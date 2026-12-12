@@ -81,6 +81,8 @@ class ReadingTests(unittest.TestCase):
 
     def test_only_conversation_text_survives(self):
         self.write([codex("developer secret", "developer"),
+                    codex("<environment_context>fixture</environment_context>", "user"),
+                    codex("# AGENTS.md instructions for test\n<INSTRUCTIONS>fixture</INSTRUCTIONS>", "user"),
                     {"type": "event_msg", "payload": {"type": "agent_message", "message": "duplicate"}},
                     {"type": "response_item", "payload": {"type": "reasoning", "text": "thought"}},
                     codex("$x^2$", ident="m1")])

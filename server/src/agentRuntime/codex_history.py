@@ -124,6 +124,31 @@ def resolve_tools(record, state, deadline):
         return
 
 
+def rollout_metadata(path):
+    try:
+        source = Path(path)
+        if not source.is_absolute():
+            return None
+        with source.open("rb") as stream:
+            row = json.loads(stream.readline(BLOCK))
+        meta = row.get("payload")
+        if row.get("type") == "session_meta" and isinstance(meta, dict):
+            return meta
+    except (OSError, ValueError, TypeError, AttributeError):
+        pass
+    return None
+
+
+def is_child_rollout(path, child, parent):
+    meta = rollout_metadata(path)
+    if not meta or meta.get("id") != child:
+        return False
+    try:
+        return meta["source"]["subagent"]["thread_spawn"]["parent_thread_id"] == parent
+    except (TypeError, KeyError):
+        return False
+
+
 def find_child(home, child, parent):
     """Look up one hook-provided UUID in its dated directories, not all history."""
     try:
@@ -135,12 +160,7 @@ def find_child(home, child, parent):
         for delta in (-1, 0, 1):  # rollout filenames follow the target's timezone
             directory = Path(home) / "sessions" / (date + datetime.timedelta(days=delta)).strftime("%Y/%m/%d")
             for path in directory.glob("rollout-*-" + child + ".jsonl"):
-                with path.open("rb") as stream:
-                    row = json.loads(stream.readline(BLOCK))
-                meta = row.get("payload", {})
-                source = meta.get("source", {})
-                spawn = source.get("subagent", {}).get("thread_spawn", {}) if isinstance(source, dict) else {}
-                if row.get("type") == "session_meta" and meta.get("id") == child and spawn.get("parent_thread_id") == parent:
+                if is_child_rollout(path, child, parent):
                     matches.append(str(path))
         return matches[0] if len(matches) == 1 else None
     except (OSError, ValueError, TypeError, AttributeError):
@@ -156,10 +176,10 @@ def child_stopped(path, child, tracker, deadline):
         stat = source.stat()
         scans = tracker.setdefault("childScans", {})
         scan = scans.setdefault(child, {})
-        key = identity(source, stat)
+        key = identity(source, stat) + [4]
         if scan.get("identity") != key or scan.get("offset", 0) > stat.st_size:
             scan.clear()
-            scan.update(identity=key, offset=0, pending=[], latest=None, unknown=False, abortSupported=False,
+            scan.update(identity=key, offset=0, pending=[], latest=None, unknown=False, metadataMatches=None,
                 goalCalls={}, goalPending=False)
         pending = set(scan["pending"])
         read = 0
@@ -184,7 +204,7 @@ def child_stopped(path, child, tracker, deadline):
                     row = json.loads(line)
                     event = row.get("payload", {})
                     if row.get("type") == "session_meta":
-                        scan["abortSupported"] = event.get("id") == child and str(event.get("cli_version", "")).startswith(("0.159.", "0.160."))
+                        scan["metadataMatches"] = event.get("id") == child
                     if row.get("type") == "event_msg":
                         if event.get("type") in ("task_started", "task_complete", "turn_aborted"):
                             scan["latest"] = {"type": event["type"], "turn": event.get("turn_id")}
@@ -193,7 +213,7 @@ def child_stopped(path, child, tracker, deadline):
                             (pending.discard if item["ended"] else pending.add)(item["id"])
                         elif event.get("type") in ("item_started", "item_completed") and str(event.get("item", {}).get("type", "")).startswith("Collab"):
                             item = event["item"]
-                            # 0.160 wait_agent emits an empty-target wait item.
+                            # An empty-target wait observes existing work.
                             # It observes existing work and cannot create a child.
                             if not (item.get("type") == "CollabAgentToolCall"
                                     and item.get("tool") == "wait"
@@ -222,7 +242,8 @@ def child_stopped(path, child, tracker, deadline):
         latest = scan.get("latest") or {}
         return (scan["offset"] == source.stat().st_size and not pending and not scan["unknown"]
                 and not scan["goalPending"] and not scan["goalCalls"]
+                and scan["metadataMatches"] is not False
                 and latest.get("turn") and (latest.get("type") == "task_complete"
-                    or (latest.get("type") == "turn_aborted" and scan["abortSupported"])))
+                    or (latest.get("type") == "turn_aborted" and scan["metadataMatches"] is True)))
     except (OSError, ValueError, TypeError):
         return False

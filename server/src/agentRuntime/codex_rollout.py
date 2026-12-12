@@ -1,29 +1,16 @@
-"""Codex 0.160 foreground work ledger, rebuilt incrementally from native records.
+"""Codex foreground work ledger, rebuilt incrementally from native records.
 
 Only status/identity metadata survives a scan. No daemon, execution, terminal
 scraping, or inactivity heuristic. Unknown layouts cannot certify completion.
 """
 import json
+from collections import deque
 from pathlib import Path
 import re
 import sqlite3
 import time
 
-from codex_history import BLOCK, PASS_BYTES, MAX_ROW, find_child, identity, item_state
-
-
-def metadata(path):
-    try:
-        with Path(path).open("rb") as stream:
-            row = json.loads(stream.readline(BLOCK))
-        return row["payload"] if row.get("type") == "session_meta" else {}
-    except (OSError, ValueError, TypeError, KeyError):
-        return {}
-
-
-def supported(path, thread):
-    meta = metadata(path)
-    return meta.get("id") == thread and str(meta.get("cli_version", "")).startswith("0.160.")
+from codex_history import BLOCK, PASS_BYTES, MAX_ROW, find_child, identity, is_child_rollout, item_state, rollout_metadata
 
 
 def output_header(output):
@@ -116,9 +103,18 @@ def consume(scan, row):
     kind = event.get("type")
     if row.get("type") == "event_msg":
         if kind in ("task_started", "task_complete", "turn_aborted"):
-            scan["latest"] = {"type": kind, "turn": event.get("turn_id")}
+            turn = event.get("turn_id")
+            if not isinstance(turn, str) or not turn:
+                scan["unknown"] = True
+                return
+            previous = (scan["latest"] or {}).get("turn")
+            if previous and previous != turn:
+                scan["previousTurns"] = (scan["previousTurns"] + [previous])[-32:]
+            scan["latest"] = {"type": kind, "turn": turn, "rootTurn": event.get("root_turn_id")}
             if kind == "task_started":
                 scan["error"] = False
+            elif kind == "task_complete" and event.get("error"):
+                scan["error"] = True
         elif kind == "error" and event.get("will_retry") is False:
             scan["error"] = True
         item = item_state(row)
@@ -134,16 +130,16 @@ def consume(scan, row):
         if kind in ("item_started", "item_completed"):
             if (detail.get("type") == "SubAgentActivity" and detail.get("kind") == "started"
                     and detail.get("agent_thread_id")):
-                scan["children"][detail["agent_thread_id"]] = True
+                scan["children"].setdefault(detail["agent_thread_id"], True)
             elif str(detail.get("type", "")).startswith("Collab"):
                 # Waiting/listening creates no new work. For calls with actual
                 # receivers, inspect those threads rather than freezing unknown.
                 if detail.get("type") != "CollabAgentToolCall":
                     scan["unknown"] = True
                 else:
-                    if detail.get("tool") in ("spawn", "spawnAgent"):
+                    if detail.get("tool") in ("spawn", "spawnAgent", "spawn_agent"):
                         for child in detail.get("receiver_thread_ids", []):
-                            scan["children"][child] = True
+                            scan["children"].setdefault(child, True)
     if row.get("type") == "response_item":
         call = event.get("call_id")
         name = str(event.get("name", "")).removeprefix("functions.")
@@ -172,11 +168,12 @@ def scan_file(path, thread, scans, budget):
     source = Path(path)
     stat = source.stat()
     scan = scans.setdefault(thread, {})
-    key = identity(source, stat) + [3]
+    key = identity(source, stat) + [5]
     if (scan.get("identity") != key or scan.get("offset", 0) > stat.st_size
             or (scan.get("size") == stat.st_size and scan.get("mtime") != stat.st_mtime_ns)):
         scan.clear()
-        scan.update(identity=key, offset=0, latest=None, pending={}, children={}, scripts={}, waits={}, unknown=False, error=False)
+        scan.update(identity=key, offset=0, latest=None, previousTurns=[], pending={}, children={},
+                    scripts={}, waits={}, unknown=False, error=False)
     with source.open("rb") as stream:
         stream.seek(scan["offset"])
         while stream.tell() < stat.st_size and budget["bytes"] > 0 and time.monotonic() < budget["deadline"]:
@@ -236,9 +233,9 @@ def goal_database(home, owner=None):
 
 
 def goal_status(database, thread):
-    """Read the 0.160 goal store without opening/creating a runtime connection."""
+    """Read the goal store without opening/creating a runtime connection."""
     if not database.exists():
-        return None  # 0.160 creates this store lazily on the first goal.
+        return None  # Created lazily on the first goal.
     connection = sqlite3.connect(database.as_uri() + "?mode=ro", uri=True, timeout=0.05)
     try:
         connection.execute("PRAGMA query_only=ON")
@@ -251,15 +248,21 @@ def goal_status(database, thread):
 def inspect(record, deadline):
     tracker = record.get("foreground", {})
     path, root = tracker.get("transcript"), record.get("id")
-    if not path or not root or not supported(path, root):
+    # A resumed file retains the version that created it. Require the bound
+    # thread's envelope and interpret the known work records below.
+    meta = rollout_metadata(path) if path and root else None
+    if meta is None:
         return None
+    if meta.get("id") != root:
+        return {"complete": False, "limited": True}
     scans = tracker.setdefault("workLedger", {})
     budget = {"bytes": PASS_BYTES, "deadline": deadline}
-    queue = [(root, path)]
+    queue = deque([(root, path)])
     visited = set()
     tasks, requests = set(), set()
     caught_up = True
     latest = None
+    previous_turns = []
     limited, failed = False, False
     try:
         database = goal_database(record["scope"], record.get("binding"))
@@ -267,22 +270,17 @@ def inspect(record, deadline):
             if time.monotonic() >= budget["deadline"]:
                 caught_up = False
                 break
-            thread, path = queue.pop(0)
+            thread, path = queue.popleft()
             if thread in visited:
                 continue
-            if len(visited) >= 64:
-                caught_up, limited = False, True
-                break
             visited.add(thread)
-            if not supported(path, thread):
-                caught_up, limited = False, True
-                continue
             scan = scan_file(path, thread, scans, budget)
             caught_up = caught_up and scan["caughtUp"] and not scan["unknown"]
             limited = limited or scan["unknown"]
             end = scan.get("latest") or {}
             if thread == root:
                 latest = end
+                previous_turns = scan["previousTurns"]
                 failed = scan.get("error", False)
             elif end.get("type") not in ("task_complete", "turn_aborted") or not end.get("turn"):
                 tasks.add("child:" + thread)
@@ -298,9 +296,17 @@ def inspect(record, deadline):
             children = dict(scan["children"])
             if thread == root:
                 children.update(tracker.get("children", {}))
-            for child in children:
-                child_path = find_child(record["scope"], child, thread)
+            for child, hint in children.items():
+                if time.monotonic() >= budget["deadline"]:
+                    caught_up = False
+                    break
+                cached = scan["children"].get(child)
+                hints = (hint,) if hint == cached else (hint, cached)
+                child_path = next((p for p in hints if isinstance(p, str) and is_child_rollout(p, child, thread)), None)
+                if child_path is None:
+                    child_path = find_child(record["scope"], child, thread)
                 if child_path:
+                    scan["children"][child] = child_path
                     queue.append((child, child_path))
                 else:
                     # A missing/foreign child must not disappear from the proof.
@@ -310,6 +316,7 @@ def inspect(record, deadline):
                                       for thread in visited if thread in scans)
         return {"complete": bool(caught_up), "latest": latest, "tasks": sorted(tasks),
                 "requests": sorted(requests), "threads": len(visited),
-                "error": failed, "limited": bool(limited), "bytesRemaining": max(0, budget["bytes"])}
+                "previousTurns": previous_turns, "error": failed, "limited": bool(limited),
+                "bytesRemaining": max(0, budget["bytes"])}
     except (OSError, ValueError, TypeError, KeyError, sqlite3.Error):
         return {"complete": False, "limited": True, "latest": latest, "tasks": sorted(tasks), "requests": sorted(requests)}

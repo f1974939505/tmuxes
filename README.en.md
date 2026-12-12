@@ -36,7 +36,7 @@ live across **Local · SSH · WSL**, with Files / Git panels, image and PDF prev
 
 | | |
 |---|---|
-| 🧠 **Built for agents** | Run Claude Code, Codex, OpenCode and Hermes in separate tmux sessions with full terminal interaction. The Codex button enters `codex --no-daemon` directly. |
+| 🧠 **Built for agents** | Run Claude Code, Codex, OpenCode and Hermes in separate tmux sessions with full terminal interaction. The Codex button enters `codex` directly. |
 | 🔔 **Done / error / decision alerts** | Native structured events distinguish running, background work, human decisions, completion, failure and unknown. Expanded targets sync every 5 seconds; background shells, subagents and monitors do not imply completion. |
 | 🌐 **Local · SSH · WSL · native Windows** | One sidebar manages local tmux, SSH, WSL and PowerShell / cmd sessions. SSH management reads reuse only manually established persistent connections. |
 | 🗂️ **Folders & alert navigation** | Drag sessions into folders saved per target. Arrows locate offscreen alerts; collapsed groups summarize reminders. Files / Git use half the sidebar by default. |
@@ -79,7 +79,7 @@ The actual 0.1.26 UI, using fictional targets, sessions, paths and output. No re
 ```
 
 - **`client/`** — React + Vite + TypeScript, terminal via [`@xterm/xterm`](https://www.npmjs.com/package/@xterm/xterm).
-- **`server/`** — Node + Express + `ws` + `node-pty`. REST provides session management, file / Range transfers, paged messages and Git. WebSocket streams interactive *attach* using retained server-side terminal state. SSH management reads use only a manually established persistent connection; failures pause access until manual reconnect.
+- **`server/`** — Node + Express + `ws` + `node-pty`. REST provides session management, file / Range transfers, paged messages and Git. WebSocket streams interactive *attach* using retained server-side terminal state. SSH management requests share a persistent connection. The first connection requires a click, and an unexpected disconnect allows one automatic recovery attempt.
 
 > **No native tmux on Windows?** No problem. The server runs natively (node-pty uses ConPTY) and reaches tmux **inside your WSL distros** via `wsl.exe`. On Linux/macOS it talks to local tmux directly. Remote hosts use the **system `ssh` binary**, reusing your existing `~/.ssh` keys / `ssh-agent` — **no passwords are ever stored.**
 
@@ -134,7 +134,7 @@ npm start              # → http://localhost:7420   (set TMUXES_OPEN=1 to auto-
 
 On page load or refresh, all sidebar target groups start collapsed, including Windows Local, WSL Ubuntu, local tmux, and SSH targets. Click a group header to expand it.
 
-Open **Agent status integration**, select an agent and click **Install / update** once. The target needs **Python 3.9+ (`python3`)**, tmux and the installed agent. Installation preserves configuration and backs up modified hooks. Trust hooks, enable plugins and restart as required, then type `claude`, `codex --no-daemon`, `opencode` or `hermes` directly. Toolbar buttons enter those same commands without injected `--remote`, `-c` or wrappers.
+Open **Agent status integration**, select an agent and click **Install / update** once. The target needs **Python 3.9+ (`python3`)**, tmux and the installed agent. Installation preserves configuration and backs up modified hooks. Trust hooks, enable plugins and restart as required, then type `claude`, `codex`, `opencode` or `hermes` directly. Toolbar buttons enter those same commands without injected `--remote`, `-c` or wrappers.
 
 - **Running / background**: the root is working, or associated shells, monitors, subagents, goals, or scheduled wakeups remain.
 - **Decision**: structured evidence indicates user input is needed; briefly resolved requests stay quiet.
@@ -147,32 +147,38 @@ Installation reads the target interactive shell PATH and exported configuration 
 
 | Agent | Integration and limits |
 | --- | --- |
-| Codex | Merges `CODEX_HOME/hooks.json` (default `~/.codex/hooks.json`); review and trust in `/hooks`. Foreground launch uses `--no-daemon`; hooks write metadata one way and bind by launch identity. Status is verified through supported hooks and structured session records. Missing background-completion evidence stays unknown; the observer never answers approvals. |
+| Codex | Run `codex` with the shared local app server. The observer matches the terminal title and foreground process to one loaded thread. For `codex --no-daemon`, review and trust the installed hooks in `/hooks`. |
 | Claude Code | Merges `CLAUDE_CONFIG_DIR/settings.json` (default `~/.claude/settings.json`). Reads lifecycle, questions, failures, and background fields. Missing background evidence or continued Stop hooks prevent completion. Another Stop hook's first continuation decision may be invisible; the confirmation period only mitigates this race. |
 | OpenCode | Installs a global v1 plugin, respecting `XDG_CONFIG_HOME`. Only v1 is currently supported. The v2 plugin API changed; installation refuses v2 without modifying its configuration. v2 status collection is not implemented. |
 | Hermes | Installs under `HERMES_HOME/plugins/tmuxes-native-observer` (default `~/.hermes`). Run `hermes plugins enable tmuxes-native-observer`, then restart. Missing lifecycle fields or background counters degrade to unknown. Install separately in each named profile's environment. |
 
 The panel shows only observations linked to current panes. Unbound, ended, and superseded historical observations are removed from the tmuxes state cache on reads; agent session history and running processes are untouched. Each row shows its last event and report time. Non-Codex records are isolated by process identity; manual binding by process-name guessing is disabled.
 
-The toolbar Codex button types `codex --no-daemon` directly into the current pane for the interactive shell to execute. Launching requires no Python, observer installation, or extra backend; tmux keeps the TUI alive. The sidebar integration panel only manages optional status collection and no longer offers a launch button. Existing daemons are not automatically stopped.
+### Codex in tmux
 
-For foreground Codex, supported native hooks identify the current process and turn. The collector then incrementally verifies commands, nested subagents, and code execution cells in local session records, and reads available goal status without modifying it. A green light requires the current turn and all observed work to finish, confirmed across two refreshes; `Stop` alone never reports success. Complete, supported structured records can recover missing startup, tool-result, or `Stop` evidence. A new prompt, user interruption, running shell / monitor / subagent, or active or paused goal never counts as completion.
+The toolbar types `codex` into the current shell. Typing the command yourself works the same way. On Linux and WSL, including Linux SSH targets, select **Codex → Install / update** once in the target's **Agent status integration**. Start Codex again when convenient. For an existing TUI, run `/title app-name session-id run-state` to set the title for that session.
 
-After updating, select Codex in the target's **Agent status integration** and click **Install / update**; first installation still requires trust in `/hooks`. An already-trusted integration can reconstruct a running session's status when its records are supported and complete, without restarting Codex to recover its startup event. The panel shows a hint during this initial incremental check. Updating local tmuxes alone does not update the target collector. Sessions that cannot be recovered from records still rely on supported hooks and may need a restart after work finishes if lifecycle evidence is incomplete.
+Setup merges `hooks.json` and puts `app-name` and `session-id` first in `[tui].terminal_title` in `$CODEX_HOME/config.toml` (default `~/.codex/config.toml`). Other title fields follow. The thread identifier is visible in other terminals sharing this configuration too. To undo the title change, restore the previous field from the adjacent `config.toml.tmuxes-*.bak` backup, or remove the field if it was added. Review hooks in `/hooks` for short-turn hints and foreground compatibility. Basic daemon status and reading work independently of hook trust.
+
+The observer verifies the foreground process group, PID and start time. It matches the title's full or shortened ID against the existing daemon's loaded threads. An ambiguous or missing match clears the binding. Switching threads with `/new`, `/resume` or `/fork` updates the binding. Closing the TUI removes it even if the daemon keeps running. The collector uses read-only requests over a local Unix socket and shares a connection per Codex home during each refresh.
+
+Completion requires a finished turn, settled subagents, background terminals and goals, and confirmation on two refreshes. Resuming an old answer, interrupting a turn or seeing an idle root alone cannot trigger a completion alert. The observer also checks supported local work records for nested activity and code execution cells. Missing runtime capabilities can leave the state unknown.
+
+For compatibility, type `codex --no-daemon` in the pane. In this mode trusted hooks prove ownership through process ancestry and the foreground group. The collector checks the latest related turn and background work in structured local records.
 
 Failed commands or image reads may lack `PostToolUse`; the collector checks supported execution records to avoid stale background status. A narrowly recognized single read-only `write_stdin` wait can be confirmed complete after its exact command exits. Code cells containing loops, later actions, or other tools still require their own completion evidence.
 
-Each observation shares an approximately 8 MiB read budget and a time limit across its root and subagents. Saved cursors allow subsequent reads to process only new records. Large images are skipped incrementally; the status cache retains identity and execution metadata, never conversation or tool output. Background work is also checked read-only. Collection does not contact a Codex daemon or add a persistent poller; SSH targets always reuse the existing management connection without new logins. Unverifiable ownership, formats, or incomplete records remain unknown. Hook input is bounded at 8 MiB.
+Each observation shares an approximately 8 MiB read budget and a time limit across its root and subagents. Saved cursors allow subsequent reads to process only new records. Large images are skipped incrementally; the status cache retains identity and execution metadata, never conversation or tool output. Background work is also checked read-only. SSH targets reuse their existing management connection for each snapshot. Unverifiable ownership, formats, or incomplete records remain unknown. Hook input is bounded at 8 MiB.
 
 Codex `waitingOnApproval` cannot identify human versus automatic review, so it currently shows unknown without a human-decision alert. Structured user questions can still alert. When a supported goal database is readable, manual goal status changes are also checked. Compatibility depends on the target's hooks and session-record structure: unfamiliar work types or unreadable records are never guessed to be complete. A green light verifies observed Codex work, not arbitrary detached external background processes.
 
 The collector stores bounded status metadata, never prompts or tool output. Installed files live under `~/.local/share/tmuxes/observer/`; records live under `~/.cache/tmuxes/observations/`. Reads are batched into the existing session refresh using the existing management connection, without additional SSH login probes or independent polling. `TMUXES_NO_AUTOHOOK` does not disable installed native integrations. To disable, remove only hooks pointing to the tmuxes observer, delete the corresponding OpenCode plugin file, or run `hermes plugins disable tmuxes-native-observer`.
 
-You can also type `codex --no-daemon` yourself in the target pane. Optional native hook collection still requires target Python and `/hooks` trust; Python is removed from the launch path. On Linux / WSL, direct launches bind through native hook process ancestry, the --no-daemon argument, process start time, and the terminal foreground process group, without a launcher identity. Update the target integration and trust its hooks; missing events or unverifiable ownership never imply a guessed binding. Unbound observations are hidden and cleaned up; incomplete linked observations stay unknown instead of guessing completion.
+To disable daemon observation, remove the thread identifier from the terminal title and restart Codex.
 
 The sidebar session area and Files / Git area each use half the available height by default; drag the divider to resize them. Unread completion, decision or error alerts outside the viewport show a small arrow and count at the top or bottom of the session area. Click it to locate the nearest reminder. Collapsed targets and folders summarize their hidden alerts. Position detection runs entirely in the browser and adds no remote reads or SSH requests.
 
-Linux / WSL hooks can prove pane ownership even if a launcher removes `TMUX` or `TMUX_PANE`, by matching the real ancestor chain against pane PIDs on the existing local tmux server. This does not scan hosts or infer ownership from agent names. After upgrading, click Install / Update for the relevant agents under the WSL target and wait for a new hook event. Missing trust, unsupported events, ambiguous ownership or daemon processes still do not produce a guessed status.
+Linux / WSL hooks can prove pane ownership even if a launcher removes `TMUX` or `TMUX_PANE`, by matching the real ancestor chain against pane PIDs on the existing local tmux server. This does not scan hosts or infer ownership from agent names. After upgrading, click Install / Update for the relevant agents under the WSL target and wait for a new hook event. Missing trust, unsupported events, ambiguous ownership still do not produce a guessed status.
 
 ## 📖 File previews and agent reading
 
@@ -188,15 +194,15 @@ Markdown opens in rendered preview mode. Switch to Source to edit, save and undo
 
 Common agent output such as `$$first formula line` / `last formula line$$` is normalized into separate math blocks while preserving matrix row breaks, lists and blockquotes, so following prose is not swallowed. Display equations support `\tag{…}` numbering; code remains unchanged.
 
-The visible file checks for changes about every 3 seconds; hidden file tabs and background pages stop checking. Unsaved edits are preserved and external changes show a conflict. Reload confirms discarding edits, and save checks the version previously read. Image and PDF updates retain zoom, page and inverted colors. Changing or temporarily missing files retry on the next check; connection and permission errors pause reads. Remote reads reuse existing management connections, and only manual connection opens SSH again. Narrow windows temporarily place right previews at the bottom and restore the layout when widened.
+The visible file checks for changes about every 3 seconds. Hidden file tabs and background pages pause checks. Unsaved edits are preserved and external changes show a conflict. Reload confirms discarding edits, and save checks the version previously read. Image and PDF updates retain zoom, page and inverted colors. Changing or temporarily missing files retry on the next check. Connection and permission errors pause reads. Remote reads reuse existing management connections. Narrow windows temporarily place right previews at the bottom and restore the layout when widened.
 
 Click Agent reading above the terminal to view recent user prompts and complete replies from the active pane. Reading starts at the latest end, continues backwards through tool-only tail segments, and lets you page through older messages without a fixed total-history limit. Click Latest messages to return to the current tail. The browser retains a movable window of up to 500 messages / approximately 8 MiB of UTF-16 text; evicted history remains reachable through pagination. Files and reading have separate tabs. Dock the preview at the bottom or right, resize it, or maximize it. Maximizing preserves the mounted terminal and its geometry; dock position and size are stored in the browser. Reading follows the bottom; even a slight upward scroll immediately stops following and preserves your position. Scroll down to the actual bottom or click Latest messages to resume following.
 
-Automatic reading parses verified **Codex / Claude Code JSONL message shapes** through the target's native integration. After upgrading tmuxes, click Install / Update once for each agent in the target's Agent integration panel, then wait for a new hook event to record its transcript path. Existing trust and other configuration are preserved. Missing bindings and unsupported formats show an explicit hint. As a fallback, select terminal output (including through Select text) and click Render selection. Terminal snapshots may contain wrapping or missing content.
+**Codex** reading uses the shared app server's paginated message API, with a verified local rollout fallback. **Claude Code** and `codex --no-daemon` use the transcript reported by trusted hooks. Install or update the integration on each target. If a binding or format is unavailable, select terminal output and click **Render selection**. Terminal snapshots may contain wrapping or missing content.
 
-Codex reading validates the record header, session ID and message shape. Resumed transcripts retain their original creation version, so a difference from the current CLI version alone does not reject an otherwise supported record.
+Local Codex rollout reading verifies the header, session ID and message shape across CLI upgrades.
 
-Reading is independent of status-light collection and filters reasoning, system instructions and tool logs. Only an open, visible reading tab fetches incremental updates every 3 seconds; hidden pages and inactive tabs pause. Failures pause updates until a successful manual connection or a reading refresh. Each read has byte and time budgets; large logs are processed in bounded segments, with up to 50 initial messages. Individual replies are no longer truncated to 256 Ki characters. A record exceeding the 7 MiB safety budget is skipped with a hint to read it in the original terminal. Scrolling up preserves your position while ownership checks continue; switching the active pane or conversation clears stale content. Conversation content stays in bounded browser/server memory and is never written to tmuxes state files, logs or browser persistent storage. Remote file and conversation reads reuse the established management connection and cannot initiate SSH, probe connectivity or reconnect automatically.
+Reading is independent of status-light collection and filters reasoning, system instructions and tool logs. Only an open, visible reading tab fetches incremental updates every 3 seconds. Hidden pages and inactive tabs pause. Updates can resume when the connection recovers or after a reading refresh. Each read has byte and time budgets. Large logs are processed in bounded segments, with up to 50 initial messages. Individual replies are no longer truncated to 256 Ki characters. A record exceeding the 7 MiB safety budget is skipped with a hint to read it in the original terminal. Scrolling up preserves your position while ownership checks continue. Switching the active pane or conversation clears stale content. Conversation content stays in bounded browser/server memory and is never written to tmuxes state files, logs or browser persistent storage. Remote file and conversation reads reuse the established management connection and cannot initiate SSH or probe connectivity.
 
 ## 🔀 Git Panel
 
@@ -220,7 +226,7 @@ Switch the sidebar bottom from `Files` to `Git`. The Git panel is scoped to the 
   set TMUXES_HOSTS=alice@web1,bob@db2:2222 && npm run dev # Windows cmd
   ```
 
-  **Cluster iron rule: no repeated SSH logins.** Expanding targets, page refreshes and polling cannot open SSH connections; click Connect / Reconnect explicitly. All platforms reuse one persistent management connection per destination and coalesce/cache session snapshots across browsers, without per-refresh SSH processes. A terminal connects on its first explicit opening per target/session; subsequent tab switches, page refreshes and browsers reuse that terminal. Transport failures, timeouts and authentication failures latch the destination offline on the server across all APIs. No automatic retries occur. Manual reconnect is allowed immediately without a long cooldown. Concurrent clicks across browsers share one attempt; elapsed time never initiates a connection. Terminal attachments reuse OpenSSH ControlMaster/ControlPersist where supported. No forced short keepalives or host scans. Configure keys and host-key trust in a normal terminal beforehand.
+  **Cluster iron rule: no repeated SSH logins.** Click Connect / Reconnect for the first connection. Each destination shares one persistent management connection. If a manually established channel drops unexpectedly, the server waits about five seconds and tries once. An initial connection failure, authentication or host-key failure, remote command timeout, or loss of the replacement channel requires a manual click. Multiple browsers and target entries for the same destination share that attempt. Manual reconnect is available immediately. Expanding targets, refreshing and polling only read server state or use an existing channel. Browsers share an open terminal. If it disconnects, click Reconnect to reattach to tmux. Terminal attachments reuse OpenSSH ControlMaster/ControlPersist where supported. Configure keys and host-key trust in a normal terminal beforehand.
 
 ## 💻 Requirements
 
@@ -347,16 +353,16 @@ On Windows, each PTY runs in a separate child process. A blocked native resize o
 
 Startup prints the process PID and diagnostic log path. Windows defaults to `%LOCALAPPDATA%\tmuxes\logs\server-<PID>.log`; other platforms use `~/.local/state/tmuxes/logs/`. Override the directory with `TMUXES_LOG_DIR`. Each process rotates its log at approximately 1 MiB with one `.1` backup. Logs contain connection, timeout, and shutdown diagnostics, never terminal output. Include this file when reporting a freeze.
 
-If typing an initial command or sending Enter fails after session creation, the API reports the error and preserves the created session. A failed SSH management channel stays offline until an explicit connection, without a long cooldown; entries with the same configured destination, user, and port share the connection identity.
+If typing an initial command or sending Enter fails after session creation, the API reports the error and preserves the created session. When several browser pages show the same tmux terminal, the most recently focused terminal controls the PTY size. Rapid resize requests are coalesced, and the browser renders at the new dimensions after the PTY acknowledges them.
 
 ## 📋 Changelog
 
-### 0.1.30 (2026-11-15)
+### 0.1.32 (2026-12-12)
 
-- **Read resumed Codex sessions:** validate the record header, session ID and recognized message shape rather than restricting the CLI version that originally created the transcript. Resumed older records and upgraded Codex sessions can use the same supported message format. Active pane / process ownership checks, incremental reads, pagination and existing management connection reuse remain in place.
-- **Stable PDF fit to panel:** reserve scrollbar space so pages near the panel height boundary do not repeatedly change scale, flicker or redraw. Fixed zoom, continuous scrolling and text selection remain available.
+- The toolbar runs `codex`. Update the target integration once to follow the selected thread in the shared daemon, including after `/new`, `/resume` and `/fork`.
+- Agent reading uses paginated Codex messages. Completion checks include background terminals, descendants and goals. Manual `codex --no-daemon` remains available.
 
-See [release history](https://github.com/f1974939505/tmuxes/blob/main/CHANGELOG.en.md) for 0.1.29 and earlier.
+See [release history](https://github.com/f1974939505/tmuxes/blob/main/CHANGELOG.en.md) for 0.1.31 and earlier.
 
 <div align="center">
 <sub>Built with React, TypeScript, node-pty &amp; xterm.js — plus a lot of tmux. Happy babysitting. 🤖</sub>

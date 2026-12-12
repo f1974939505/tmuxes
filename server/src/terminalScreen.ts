@@ -1,6 +1,7 @@
 import headless, { type ITerminalAddon } from '@xterm/headless';
 import serialize from '@xterm/addon-serialize';
 import unicode11 from '@xterm/addon-unicode11';
+import type { PtyProcess } from './ptyProcess.js';
 
 export interface ScreenSnapshot { cols: number; rows: number; data: string }
 
@@ -11,6 +12,8 @@ export class TerminalScreen {
   private disposed = false;
   private pendingBytes = 0;
   private waiting = new Set<() => void>();
+  private pendingResize?: { cols: number; rows: number; applied: () => void };
+  private resizing = false;
 
   constructor(cols: number, rows: number) {
     this.term = new headless.Terminal({ cols, rows, scrollback: 1000, allowProposedApi: true });
@@ -40,6 +43,33 @@ export class TerminalScreen {
       this.term.resize(cols, rows);
       applied();
     });
+  }
+
+  resizePty(pty: Pick<PtyProcess, 'resize' | 'resizeOrdered'>, cols: number, rows: number, applied: () => void): void {
+    this.pendingResize = { cols, rows, applied };
+    this.flushResize(pty);
+  }
+
+  private flushResize(pty: Pick<PtyProcess, 'resize' | 'resizeOrdered'>): void {
+    if (this.disposed || this.resizing || !this.pendingResize) return;
+    const { cols, rows, applied } = this.pendingResize;
+    this.pendingResize = undefined;
+    if (this.term.cols === cols && this.term.rows === rows) return;
+    this.resizing = true;
+    const commit = () => this.resize(cols, rows, () => {
+      applied();
+      this.resizing = false;
+      this.flushResize(pty);
+    });
+    try {
+      if (pty.resizeOrdered) pty.resizeOrdered(cols, rows, commit);
+      else {
+        pty.resize(cols, rows);
+        commit();
+      }
+    } catch {
+      this.resizing = false; // The PTY may have just exited.
+    }
   }
 
   snapshot(callback: (screen: ScreenSnapshot | null) => void): void {

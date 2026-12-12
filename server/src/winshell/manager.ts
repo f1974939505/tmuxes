@@ -102,9 +102,8 @@ export class WinShellSession {
   }
 
   resize(cols: number, rows: number): void {
-    this.screen.resize(cols, rows, () => {
+    this.screen.resizePty(this.ptyProc, cols, rows, () => {
       for (const c of this.clients) if (c.isOpen()) c.sendControl({ type: 'geometry', cols, rows });
-      try { this.ptyProc.resize(cols, rows); } catch { /* pty exited */ }
     });
   }
 

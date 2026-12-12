@@ -20,7 +20,7 @@ export function NativeObserverPanel({ targetId, observers, refresh }: {
     settling: t.nativeSettling, unknown: t.nativeUnknown, idle: t.done };
   const linked = observers.filter((observer) => observer.session && observer.pane);
   const renderObserver = (observer: NativeObserver) => <div className="native-observer" key={observer.key}>
-      <div><strong>{observer.kind}</strong> <code title={observer.id}>{observer.id.slice(0, 8)}</code>
+      <div><strong>{observer.kind}</strong> <code title={observer.id}>{observer.kind === 'codex' ? observer.id.slice(-8) : observer.id.slice(0, 8)}</code>
         <span className="badge">{observer.reason === 'error' ? t.nativeError : labels[observer.state]}</span>
       </div>
       <small>{observer.session ? `${observer.session}:${observer.window} · ${observer.pane}` : t.nativeUnbound}{observer.capability === 'limited' ? ` · ${t.nativeLimited}` : ''}</small>

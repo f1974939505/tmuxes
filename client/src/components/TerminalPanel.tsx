@@ -132,36 +132,48 @@ export function TerminalPanel({ targetId, targetKind, targetLabel, session, font
 
     // Debounced fit on container resize → push new geometry to the PTY.
     let resizeTimer: number | undefined;
-    const refit = () => {
+    let claimSize = false;
+    const scheduleFit = (claim = false) => {
       if (disposed) return;
+      claimSize ||= claim;
       window.clearTimeout(resizeTimer);
       resizeTimer = window.setTimeout(() => {
         if (disposed || document.hidden) return;
         const geo = handle.refit(false);
-        if (geo && (geo.cols !== lastCols || geo.rows !== lastRows)) {
+        const claim = claimSize && document.hasFocus();
+        claimSize = false;
+        if (geo && (claim || geo.cols !== lastCols || geo.rows !== lastRows)) {
           lastCols = geo.cols;
           lastRows = geo.rows;
-          socket.resize(geo.cols, geo.rows);
+          socket.resize(geo.cols, geo.rows, claim);
         }
         handle.term.refresh(0, handle.term.rows - 1);
       }, RESIZE_DEBOUNCE_MS);
     };
+    const refit = () => scheduleFit();
+    const focusFit = () => scheduleFit(true);
+    const visibilityFit = () => { if (!document.hidden) scheduleFit(document.hasFocus()); };
     refitRef.current = refit;
     const observer = new ResizeObserver(refit);
     observer.observe(host);
     // Browser zoom/DPR, font readiness and returning from a hidden tab can
     // change character metrics without changing the host's CSS dimensions.
     window.addEventListener('resize', refit);
-    document.addEventListener('visibilitychange', refit);
+    window.addEventListener('focus', focusFit);
+    host.addEventListener('focusin', focusFit);
+    document.addEventListener('visibilitychange', visibilityFit);
     document.fonts?.addEventListener('loadingdone', refit);
     void document.fonts?.ready.then(refit);
+    if (document.hasFocus()) focusFit();
 
     return () => {
       disposed = true; fileRequest?.abort();
       window.clearTimeout(resizeTimer);
       observer.disconnect();
       window.removeEventListener('resize', refit);
-      document.removeEventListener('visibilitychange', refit);
+      window.removeEventListener('focus', focusFit);
+      host.removeEventListener('focusin', focusFit);
+      document.removeEventListener('visibilitychange', visibilityFit);
       document.fonts?.removeEventListener('loadingdone', refit);
       refitRef.current = () => {};
       dataSub.dispose();
@@ -195,10 +207,23 @@ export function TerminalPanel({ targetId, targetKind, targetLabel, session, font
     }
   };
 
+  const reconnect = async () => {
+    if (targetKind === 'ssh') {
+      setStatus({ kind: 'connecting' });
+      try {
+        await api.connectTarget(targetId);
+      } catch (e) {
+        setStatus({ kind: 'ssh', message: e instanceof Error ? e.message : t.sshInterrupted });
+        return;
+      }
+    }
+    setGeneration(g => g + 1);
+  };
+
   return (
     <div className="panel">
       <TerminalClipboard terminal={terminal} fontSize={fontSize} onRead={onRead} onRender={onRender} connected={status.kind === 'connected'}
-        overlay={<StatusBanner status={status} onReconnect={() => setGeneration((g) => g + 1)} />}
+        overlay={<StatusBanner status={status} onReconnect={reconnect} />}
         actions={targetKind !== 'winlocal' && (
         <>
           <button

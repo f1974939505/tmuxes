@@ -154,15 +154,61 @@ describe('SSH cluster iron rule (mock processes, no network)', () => {
     expect((await ssh.runSshManagementCommand(target, 'ssh', argv)).code).toBe(255);
     expect(spawn).toHaveBeenCalledTimes(1);
   });
-  it('time passing after failure never schedules another login', async () => {
+  it('makes one recovery attempt for a dropped connection, even across aliases and repeated reads', async () => {
     vi.useFakeTimers();
     try {
-      const child = fakeSsh(); spawn.mockReturnValue(child);
+      const child = fakeSsh();
+      const replacement = fakeSsh();
+      spawn.mockReturnValueOnce(child).mockReturnValueOnce(replacement);
+      const ssh = await import('../src/sshManagement.js');
+      await ssh.connectSshTarget(target);
+      child.stderr.emit('data', Buffer.from('Connection reset by peer'));
+      child.emit('close', 255, null);
+      const alias = { ...target, id: 'other-browser' };
+      expect(ssh.sshTargetStatus(alias)).toBe('connecting');
+      await Promise.all(Array.from({ length: 20 }, (_, i) => ssh.runSshManagementCommand(i % 2 ? alias : target, 'ssh', argv)));
+      expect(spawn).toHaveBeenCalledTimes(1);
+      await vi.advanceTimersByTimeAsync(5_000);
+      expect(ssh.sshTargetStatus(alias)).toBe('connected');
+      expect(spawn).toHaveBeenCalledTimes(2);
+      replacement.emit('close', 255, null);
+      await vi.advanceTimersByTimeAsync(60 * 60_000);
+      expect(ssh.sshTargetStatus(target)).toBe('offline');
+      expect(spawn).toHaveBeenCalledTimes(2);
+    } finally { vi.useRealTimers(); }
+  });
+  it('a failed automatic attempt stays offline until the next explicit click', async () => {
+    vi.useFakeTimers();
+    try {
+      const child = fakeSsh();
+      const failed = fakeSsh();
+      failed.stdin.write.mockImplementation(() => queueMicrotask(() => failed.emit('close', 255, null)));
+      spawn.mockReturnValueOnce(child).mockReturnValueOnce(failed).mockImplementation(fakeSsh);
       const ssh = await import('../src/sshManagement.js');
       await ssh.connectSshTarget(target);
       child.emit('close', 255, null);
       await vi.advanceTimersByTimeAsync(60 * 60_000);
-      expect(ssh.sshTargetConnected(target)).toBe(false);
+      expect(ssh.sshTargetStatus(target)).toBe('offline');
+      expect(spawn).toHaveBeenCalledTimes(2);
+      const results = await Promise.all([ssh.connectSshTarget(target), ssh.connectSshTarget({ ...target, id: 'alias' })]);
+      expect(results.map(r => r.code)).toEqual([0, 0]);
+      expect(spawn).toHaveBeenCalledTimes(3);
+      ssh.disposeSshTargets();
+    } finally { vi.useRealTimers(); }
+  });
+  it('does not recover when the initial login or host key check fails', async () => {
+    vi.useFakeTimers();
+    try {
+      const child = fakeSsh();
+      child.stdin.write.mockImplementation(() => queueMicrotask(() => {
+        child.stderr.emit('data', Buffer.from('Host key verification failed.'));
+        child.emit('close', 255, null);
+      }));
+      spawn.mockReturnValue(child);
+      const ssh = await import('../src/sshManagement.js');
+      expect((await ssh.connectSshTarget(target)).code).toBe(255);
+      await vi.advanceTimersByTimeAsync(60 * 60_000);
+      expect(ssh.sshTargetStatus(target)).toBe('offline');
       expect(spawn).toHaveBeenCalledTimes(1);
     } finally { vi.useRealTimers(); }
   });

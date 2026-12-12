@@ -30,7 +30,7 @@ describe('agent launch', () => {
     const bundle = runtimeBundle();
     expect(bundle.hash).toMatch(/^[0-9a-f]{20}$/);
     expect(runtimeBundle()).toEqual(bundle);
-    for (const name of ['main.py', 'state.py', 'claude.py', 'codex.py', 'hook.py', 'websocket.py', 'opencode.mjs', 'hermes_plugin.py']) {
+    for (const name of ['main.py', 'state.py', 'claude.py', 'codex.py', 'codex_shared.py', 'codex_messages.py', 'hook.py', 'websocket.py', 'opencode.mjs', 'hermes_plugin.py']) {
       expect(bundle.files[name]).toBeTruthy();
     }
   });

@@ -9,7 +9,7 @@ import { TerminalSession, track, existingTerminal } from './terminalSession.js';
 import { winShell, type ShellClient } from '../winshell/manager.js';
 import type { ClientControl } from './protocol.js';
 import { log } from '../logger.js';
-import { sshTargetConnected, blockSshTarget } from '../sshManagement.js';
+import { sshTargetConnected } from '../sshManagement.js';
 
 const HEARTBEAT_MS = 30_000;
 
@@ -161,7 +161,6 @@ export function attachWebSocket(server: HttpServer): void {
         const ts = new TerminalSession(ws, target, session, cols, rows);
         track(ts);
       } catch {
-        if (target.kind === 'ssh') blockSshTarget(target);
         ws.close(1011, 'Terminal launch failed; reconnect manually');
       }
     });

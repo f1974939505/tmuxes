@@ -36,7 +36,7 @@ import { winShell, ManagerError } from '../winshell/manager.js';
 import { installNativeObserver } from '../agentHooks.js';
 import { commandArgv } from '../tmux/builder.js';
 import { runTargetCommand } from '../targetCommand.js';
-import { connectSshTarget } from '../sshManagement.js';
+import { connectSshTarget, sshTargetStatus } from '../sshManagement.js';
 import { requireFileVersion, serveFileContent, serveFilePreview } from '../fileContent.js';
 import { readAgentMessages } from '../agentMessages.js';
 
@@ -116,6 +116,12 @@ apiRouter.post('/targets/:id/connect', wrap(async (req, res) => {
   const result = await connectSshTarget(target);
   if (result.code !== 0) throw new TmuxError(503, result.stderr.trim());
   res.json({ ok: true });
+}));
+
+apiRouter.get('/targets/:id/connection', wrap(async (req, res) => {
+  const target = requireTarget(req);
+  if (target.kind !== 'ssh') throw new TmuxError(400, 'Not an SSH target');
+  res.set('Cache-Control', 'no-store').json({ status: sshTargetStatus(target) });
 }));
 
 apiRouter.get('/health', (_req, res) => {

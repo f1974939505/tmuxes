@@ -4,6 +4,7 @@ import type { CommandResult, RunOptions } from './exec.js';
 import { config } from './config.js';
 import { sshDestination, type Target } from './targets.js';
 import { sshClientArgs } from './tmux/builder.js';
+import { classifySsh } from './ws/sshState.js';
 
 interface RemoteCommand {
   command: string;
@@ -42,7 +43,10 @@ const SENSITIVE_SSH_OPTIONS = new Set([
 
 const sessions = new Map<string, SshManagementSession>();
 const connecting = new Map<string, Promise<CommandResult>>();
+const recoveryTimers = new Map<string, NodeJS.Timeout>();
+const RECOVERY_DELAY_MS = 5_000;
 let nextGeneration = 0;
+let stopping = false;
 
 function targetKey(target: Target): string {
   return `${sshDestination(target)}:${target.port ?? 22}`;
@@ -129,28 +133,37 @@ class SshManagementSession {
   private queue: Promise<void> = Promise.resolve();
   private stdout = '';
   private sshStderr = '';
+  private recoverySuppressed = false;
   closed = false;
   ready = false;
   private pending?: PendingCommand;
 
-  constructor(target: Target) {
+  constructor(target: Target, private readonly canRecover: boolean) {
     this.child = spawn('ssh', connectArgsFor(target), { shell: false, windowsHide: true });
-    this.child.stdin.on('error', () => this.dispose());
+    this.child.stdin.on('error', () => this.dispose(false));
     this.child.stdout.on('data', (chunk: Buffer) => this.onStdout(chunk.toString('utf8')));
     this.child.stderr.on('data', (chunk: Buffer) => {
       this.sshStderr = (this.sshStderr + chunk.toString('utf8')).slice(-65536);
     });
     this.child.on('error', (err) => {
-      this.closed = true;
       this.finishPending(null, null, err.message);
+      this.dispose();
     });
-    this.child.on('close', (code, signal) => {
+    this.child.once('close', (code, signal) => {
+      const failure = classifySsh(this.sshStderr)?.state;
+      const recover = !this.recoverySuppressed && this.ready && this.canRecover && code === 255
+        && failure !== 'authfail' && failure !== 'hostkey';
       this.closed = true;
       this.finishPending(code, signal, this.sshStderr || 'ssh connection closed');
+      if (recover) scheduleRecovery(target, this);
     });
   }
 
-  dispose(): void {
+  dispose(suppressRecovery = true): void {
+    // EPIPE can precede the child's transport exit. It suspends reads but
+    // leaves the exit handler to decide whether the one retry is appropriate.
+    if (suppressRecovery) this.recoverySuppressed = true;
+    if (this.closed) return;
     this.closed = true;
     this.finishPending(255, null, 'ssh management channel closed');
     try {
@@ -189,7 +202,7 @@ class SshManagementSession {
       }
 
       this.child.stdin.write(scriptFor(id, command, input, opts.memoryOnly), (err) => {
-        if (err) { this.finishPending(null, null, err.message); this.dispose(); }
+        if (err) { this.finishPending(null, null, err.message); this.dispose(false); }
       });
     });
   }
@@ -237,30 +250,55 @@ class SshManagementSession {
   }
 }
 
-/** Called only by the explicit Connect/Reconnect endpoint. Never from reads. */
-export function connectSshTarget(target: Target): Promise<CommandResult> {
+function cancelRecovery(key: string): void {
+  const timer = recoveryTimers.get(key);
+  if (timer) clearTimeout(timer);
+  recoveryTimers.delete(key);
+}
+
+/** The established channel's exit is the sole trigger for automatic recovery. */
+function scheduleRecovery(target: Target, lost: SshManagementSession): void {
   const key = targetKey(target);
+  if (stopping || sessions.get(key) !== lost || recoveryTimers.has(key)) return;
+  const timer = setTimeout(() => {
+    recoveryTimers.delete(key);
+    if (!stopping && sessions.get(key) === lost) {
+      void startConnection(target, false).catch(() => {});
+    }
+  }, RECOVERY_DELAY_MS);
+  timer.unref();
+  recoveryTimers.set(key, timer);
+}
+
+/** Called only by the explicit Connect/Reconnect endpoint. */
+export function connectSshTarget(target: Target): Promise<CommandResult> {
+  cancelRecovery(targetKey(target));
+  return startConnection(target, true);
+}
+
+function startConnection(target: Target, canRecover: boolean): Promise<CommandResult> {
+  const key = targetKey(target);
+  if (stopping) return Promise.resolve(offline());
   const pending = connecting.get(key);
   if (pending) return pending;
   const existing = sessions.get(key);
   if (existing && !existing.closed && existing.ready) return Promise.resolve({ code: 0, signal: null, stdout: '', stderr: '' });
   if (existing && !existing.closed) return Promise.resolve(offline('SSH connection is already being established; no new connection attempted.'));
-  // Coalesce clicks across all browsers/aliases before starting a child.
-  // Failures stay offline for ordinary reads; only another explicit call here
-  // may retry. No timer, scheduler or cooldown expiry ever opens SSH.
+  // Both sources share one attempt across all browsers and target IDs.
   const attempt = Promise.resolve().then(async () => {
-    const session = new SshManagementSession(target);
+    if (stopping) return offline();
+    const session = new SshManagementSession(target, canRecover);
     sessions.set(key, session);
     const result = await session.run('true', undefined, { timeoutMs: 10_000 });
     session.ready = result.code === 0 && !session.closed;
     if (!session.ready) session.dispose();
-    return result;
+    return session.ready || result.code !== 0 ? result : offline();
   }).finally(() => { if (connecting.get(key) === attempt) connecting.delete(key); });
   connecting.set(key, attempt);
   return attempt;
 }
 
-function offline(message = 'SSH offline. Use Connect / Reconnect explicitly; automatic logins are disabled.'): CommandResult {
+function offline(message = 'SSH offline. Use Connect / Reconnect.'): CommandResult {
   return { code: 255, signal: null, stdout: '', stderr: message };
 }
 
@@ -269,18 +307,28 @@ export function sshTargetConnected(target: Target): boolean {
   return !!session && !session.closed && session.ready;
 }
 
+export function sshTargetStatus(target: Target): 'connected' | 'connecting' | 'offline' {
+  if (sshTargetConnected(target)) return 'connected';
+  const key = targetKey(target);
+  return connecting.has(key) || recoveryTimers.has(key) ? 'connecting' : 'offline';
+}
+
 export function sshConnectionGeneration(target: Target): number | undefined {
   return sessions.get(targetKey(target))?.generation;
 }
 
 export function blockSshTarget(target: Target, generation?: number): void {
-  const session = sessions.get(targetKey(target));
+  const key = targetKey(target);
+  const session = sessions.get(key);
   // A delayed exit from an old terminal must not take a manual retry offline.
   if (generation !== undefined && session?.generation !== generation) return;
+  cancelRecovery(key);
   session?.dispose();
 }
 
 export function disposeSshTargets(): void {
+  stopping = true;
+  for (const key of recoveryTimers.keys()) cancelRecovery(key);
   for (const session of sessions.values()) session.dispose();
 }
 

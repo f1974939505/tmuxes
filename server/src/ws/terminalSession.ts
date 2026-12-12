@@ -6,7 +6,7 @@ import type { Target } from '../targets.js';
 import { attachArgv } from '../tmux/builder.js';
 import { resolveExecutable } from '../exe.js';
 import { classifySsh } from './sshState.js';
-import type { ClientControl, ServerControl } from './protocol.js';
+import type { ClientControl, ServerControl, SshState } from './protocol.js';
 import { log } from '../logger.js';
 import { TerminalScreen } from '../terminalScreen.js';
 import { blockSshTarget, sshConnectionGeneration } from '../sshManagement.js';
@@ -22,13 +22,14 @@ export class TerminalSession {
   private clients = new Map<WebSocket, boolean>();
   private pendingClients = new Set<WebSocket>();
   private readonly screen: TerminalScreen;
-  private cols: number;
-  private rows: number;
+  private sizeOwner?: WebSocket;
+  private sizes = new Map<WebSocket, { cols: number; rows: number }>();
   key: string;
   private heartbeat?: NodeJS.Timeout;
   private killTimer?: NodeJS.Timeout;
   /** Scan ssh output for failure/prompt states until the link looks healthy. */
   private sshScanBudget: number;
+  private sshFailure?: SshState;
   private readonly sshGeneration?: number;
 
   constructor(
@@ -40,7 +41,6 @@ export class TerminalSession {
   ) {
     this.key = `${target.id}/${session}`;
     this.sshGeneration = sshConnectionGeneration(target);
-    this.cols = cols; this.rows = rows;
     this.screen = new TerminalScreen(cols, rows);
     this.sshScanBudget = target.kind === 'ssh' ? 8192 : 0;
 
@@ -64,21 +64,29 @@ export class TerminalSession {
   /** Browser remounts and tab switches reuse the PTY instead of reopening SSH. */
   attach(ws: WebSocket, cols: number, rows: number): void {
     if (this.disposed) { ws.close(); return; }
-    ws.on('message', (data, isBinary) => { if (this.clients.has(ws)) this.onClientMessage(data, isBinary); });
+    ws.on('message', (data, isBinary) => { if (this.clients.has(ws)) this.onClientMessage(ws, data, isBinary); });
     this.pendingClients.add(ws);
-    const detach = () => { this.clients.delete(ws); this.pendingClients.delete(ws); };
+    this.sizes.set(ws, { cols, rows });
+    const detach = () => this.detach(ws);
     ws.on('close', detach);
     ws.on('error', detach);
     ws.on('pong', () => { if (this.clients.has(ws)) this.clients.set(ws, true); });
-    this.resize(cols, rows);
+    if (!this.sizeOwner) this.claimSize(ws);
     this.screen.snapshot(screen => {
       if (this.disposed) return;
       if (!this.pendingClients.delete(ws) || ws.readyState !== ws.OPEN) return;
-      if (!screen) { ws.close(1011, 'Terminal snapshot unavailable'); return; }
+      if (!screen) { this.detach(ws); ws.close(1011, 'Terminal snapshot unavailable'); return; }
       ws.send(JSON.stringify({ type: 'restore', ...screen }));
       this.clients.set(ws, true);
       ws.send(JSON.stringify({ type: 'ready', target: this.target.id, session: this.session }));
     });
+  }
+
+  private detach(ws: WebSocket): void {
+    this.clients.delete(ws);
+    this.pendingClients.delete(ws);
+    this.sizes.delete(ws);
+    if (this.sizeOwner === ws) this.sizeOwner = undefined;
   }
 
   rename(session: string): void {
@@ -90,7 +98,10 @@ export class TerminalSession {
     if (this.sshScanBudget > 0) {
       this.sshScanBudget -= data.length;
       const ssh = classifySsh(data);
-      if (ssh) this.sendControl({ type: 'ssh', state: ssh.state, message: ssh.message });
+      if (ssh) {
+        if (ssh.state === 'authfail' || ssh.state === 'hostkey') this.sshFailure = ssh.state;
+        this.sendControl({ type: 'ssh', state: ssh.state, message: ssh.message });
+      }
     }
     if (!this.screen.write(data, () => this.sendBinary(Buffer.from(data, 'utf8')))) {
       log.warn(`Terminal parser overloaded: ${this.key}; no automatic reconnect`);
@@ -99,13 +110,16 @@ export class TerminalSession {
   }
 
   private onPtyExit(exitCode: number | null): void {
-    if (!this.disposed && this.target.kind === 'ssh' && exitCode !== 0) blockSshTarget(this.target, this.sshGeneration);
+    // The management channel observes its own transport loss. A tmux exit
+    // or a separate terminal's network failure must not kill that channel
+    // before it can report the disconnect and arrange its single recovery.
+    if (!this.disposed && this.sshFailure && exitCode === 255) blockSshTarget(this.target, this.sshGeneration);
     this.sendControl({ type: 'exit', code: exitCode });
     this.closeWs(1000, 'pty exited');
     this.dispose();
   }
 
-  private onClientMessage(data: unknown, isBinary: boolean): void {
+  private onClientMessage(ws: WebSocket, data: unknown, isBinary: boolean): void {
     if (this.disposed) return;
     if (isBinary) {
       // Raw keystrokes → straight into the PTY.
@@ -123,37 +137,35 @@ export class TerminalSession {
       const cols = clampDim(msg.cols);
       const rows = clampDim(msg.rows);
       if (cols && rows) {
-        try {
-          this.resize(cols, rows);
-        } catch {
-          /* pty may have exited */
-        }
+        this.sizes.set(ws, { cols, rows });
+        if (msg.claim === true || !this.sizeOwner || this.sizeOwner === ws) this.claimSize(ws);
       }
     } else if (msg.type === 'ping') {
       this.sendControl({ type: 'pong' });
     }
   }
 
-  private resize(cols: number, rows: number): void {
-    if (this.cols === cols && this.rows === rows) return;
-    this.cols = cols; this.rows = rows;
-    this.screen.resize(cols, rows, () => {
+  private claimSize(ws: WebSocket): void {
+    const size = this.sizes.get(ws);
+    if (!size) return;
+    this.sizeOwner = ws;
+    const { cols, rows } = size;
+    this.screen.resizePty(this.ptyProc, cols, rows, () => {
       this.sendControl({ type: 'geometry', cols, rows });
-      try { this.ptyProc.resize(cols, rows); } catch { /* PTY may have exited */ }
     });
   }
 
   private sendBinary(buf: Buffer): void {
     if (this.disposed) return;
     for (const ws of this.clients.keys()) {
-      if (ws.readyState !== ws.OPEN) { this.clients.delete(ws); continue; }
+      if (ws.readyState !== ws.OPEN) { this.detach(ws); continue; }
       if (ws.bufferedAmount + buf.length > 4 * HIGH_WATER) {
         log.warn(`Slow terminal viewer detached from ${this.key}; PTY kept alive`);
-        this.clients.delete(ws);
+        this.detach(ws);
         ws.terminate();
         continue;
       }
-      ws.send(buf, { binary: true }, error => { if (error) this.clients.delete(ws); });
+      ws.send(buf, { binary: true }, error => { if (error) this.detach(ws); });
     }
   }
 
@@ -165,12 +177,12 @@ export class TerminalSession {
   private tick(): void {
     for (const [ws, alive] of this.clients) {
       if (!alive) {
-        this.clients.delete(ws);
+        this.detach(ws);
         ws.terminate();
         continue;
       }
       this.clients.set(ws, false);
-      try { ws.ping(); } catch { this.clients.delete(ws); }
+      try { ws.ping(); } catch { this.detach(ws); }
     }
   }
 
@@ -179,6 +191,8 @@ export class TerminalSession {
       for (const ws of [...this.clients.keys(), ...this.pendingClients]) if (ws.readyState === ws.OPEN) ws.close(code, reason);
       this.pendingClients.clear();
       this.clients.clear();
+      this.sizes.clear();
+      this.sizeOwner = undefined;
     } catch {
       /* ignore */
     }

@@ -4,8 +4,10 @@ import { EventEmitter } from 'node:events';
 import { existsSync } from 'node:fs';
 import { log } from './logger.js';
 
-export type PtyProcess = Pick<pty.IPty, 'write' | 'resize' | 'kill' | 'onData' | 'onExit'>;
-type Request = { id: number; type: string; [key: string]: unknown };
+export type PtyProcess = Pick<pty.IPty, 'write' | 'resize' | 'kill' | 'onData' | 'onExit'> & {
+  resizeOrdered?(cols: number, rows: number, applied: () => void): void;
+};
+type Request = { id: number; type: string; applied?: () => void; [key: string]: unknown };
 const hosts = new Set<IsolatedPty>();
 
 /** Windows native PTY calls can block indefinitely. Never run them in the HTTP process. */
@@ -13,7 +15,7 @@ export class IsolatedPty implements PtyProcess {
   private child: ChildProcess;
   private events = new EventEmitter();
   private serial = 0;
-  private pending?: { id: number; timer: NodeJS.Timeout };
+  private pending?: { id: number; timer: NodeJS.Timeout; applied?: () => void };
   private queue: Request[] = [];
   private queuedBytes = 0;
   private closing = false;
@@ -36,7 +38,10 @@ export class IsolatedPty implements PtyProcess {
       if (msg.type === 'data' && !this.closing) this.events.emit('data', msg.data);
       if (msg.type === 'error') log.warn(`PTY host ${this.child.pid}: ${msg.message}`);
       if (msg.type === 'ack' && msg.id === this.pending?.id) {
-        clearTimeout(this.pending.timer); this.pending = undefined; this.flush();
+        const { timer, applied } = this.pending;
+        clearTimeout(timer); this.pending = undefined;
+        applied?.();
+        this.flush();
       }
       if (msg.type === 'exit') this.exitCode = msg.code;
     });
@@ -58,9 +63,12 @@ export class IsolatedPty implements PtyProcess {
       binary: Buffer.isBuffer(data), bytes: Buffer.byteLength(data) });
   }
   resize(cols: number, rows: number): void {
+    this.resizeOrdered(cols, rows);
+  }
+  resizeOrdered(cols: number, rows: number, applied?: () => void): void {
     // One pending resize at most; input ordering is otherwise preserved.
     this.queue = this.queue.filter(x => x.type !== 'resize');
-    this.enqueue('resize', { cols, rows });
+    this.enqueue('resize', { cols, rows, applied });
   }
   private enqueue(type: string, fields: Record<string, unknown>): void {
     if (this.closing) return;
@@ -75,11 +83,12 @@ export class IsolatedPty implements PtyProcess {
     if (this.closing || this.pending || !this.queue.length) return;
     const request = this.queue.shift()!;
     if (request.type === 'write') this.queuedBytes -= request.bytes as number;
-    this.pending = { id: request.id, timer: setTimeout(() => {
+    const { applied, ...message } = request;
+    this.pending = { id: request.id, applied, timer: setTimeout(() => {
       log.warn(`PTY host ${this.child.pid} ${request.type} timed out; no automatic reconnect`);
       this.kill();
     }, 10_000) };
-    this.child.send?.(request, error => { if (error) this.kill(); });
+    this.child.send?.(message, error => { if (error) this.kill(); });
   }
   kill(): void {
     if (this.closing) return;

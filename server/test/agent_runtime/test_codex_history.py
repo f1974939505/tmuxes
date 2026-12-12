@@ -113,8 +113,14 @@ class HistoryTests(unittest.TestCase):
         self.write([self.event("task_started")], append=True)
         self.assertFalse(self.child_stopped())
 
-    def test_unknown_version_cannot_certify_aborted_child(self):
+    def test_new_version_with_verified_identity_can_certify_aborted_child(self):
         self.write([self.meta(version="future"), self.event("turn_aborted")])
+        self.assertTrue(self.child_stopped())
+
+    def test_other_threads_metadata_cannot_certify_child_completion(self):
+        meta = self.meta()
+        meta["payload"]["id"] = "another-child"
+        self.write([meta, self.event("task_complete")])
         self.assertFalse(self.child_stopped())
 
     def test_large_complete_rows_are_read_within_the_pass_budget(self):

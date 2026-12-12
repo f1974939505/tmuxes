@@ -17,7 +17,7 @@ import {
 } from './formats.js';
 import { isValidSessionName } from '../validate.js';
 import { applyNativeObservers, type NativeObserver } from '../nativeObservers.js';
-import { sshTargetConnected } from '../sshManagement.js';
+import { sshConnectionGeneration, sshTargetConnected, sshTargetStatus } from '../sshManagement.js';
 import { existingTerminal } from '../ws/terminalSession.js';
 
 export type LaunchAgent = 'claude' | 'codex' | 'opencode' | 'hermes';
@@ -56,16 +56,19 @@ export async function listSessions(target: Target): Promise<SessionInfo[]> {
 }
 
 type Snapshot = { sessions: SessionInfo[]; observers: NativeObserver[] };
-const snapshots = new Map<string, { at: number; value: Promise<Snapshot> }>();
+const snapshots = new Map<string, { at: number; generation?: number; value: Promise<Snapshot> }>();
 export function invalidateSessionSnapshot(id: string): void { snapshots.delete(id); }
 
 export async function listSessionSnapshot(target: Target): Promise<Snapshot> {
   if (target.kind === 'ssh' && !sshTargetConnected(target)) {
-    throw new TmuxError(503, 'SSH offline. Click Connect / Reconnect; no automatic connection attempted.');
+    throw new TmuxError(503, sshTargetStatus(target) === 'connecting'
+      ? 'SSH connection in progress.'
+      : 'SSH offline. Click Connect / Reconnect.');
   }
+  const generation = target.kind === 'ssh' ? sshConnectionGeneration(target) : undefined;
   const cached = snapshots.get(target.id);
-  if (cached && (cached.at === Infinity || Date.now() - cached.at < 5000)) return cached.value;
-  const entry = { at: Infinity, value: readSessionSnapshot(target) };
+  if (cached && cached.generation === generation && (cached.at === Infinity || Date.now() - cached.at < 5000)) return cached.value;
+  const entry = { at: Infinity, generation, value: readSessionSnapshot(target) };
   snapshots.set(target.id, entry);
   try {
     const result = await entry.value;
@@ -159,7 +162,7 @@ export async function launchAgentInSession(
   name: string,
   agent: LaunchAgent,
 ): Promise<void> {
-  const augmented = await prepareAgentCommand(target, agent === 'codex' ? 'codex --no-daemon' : agent);
+  const augmented = await prepareAgentCommand(target, agent);
 
   const set = await run(target, [
     'set-option',

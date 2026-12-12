@@ -8,7 +8,7 @@ import type { SshState } from './protocol.js';
 const MATCHERS: { state: SshState; re: RegExp; message: string }[] = [
   {
     state: 'hostkey',
-    re: /authenticity of host|fingerprint|known_hosts|REMOTE HOST IDENTIFICATION HAS CHANGED/i,
+    re: /authenticity of host|fingerprint|known_hosts|host key verification failed|REMOTE HOST IDENTIFICATION HAS CHANGED/i,
     message: 'Unknown or changed host key — verify the host in a regular terminal first.',
   },
   {

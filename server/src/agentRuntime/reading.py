@@ -82,6 +82,13 @@ def message(line, offset, kind, sid):
             return None
         if not text.strip():
             return None
+        if kind == "codex" and role == "user":
+            # Embedded rollouts also encode Codex-generated context as user input.
+            if any(text.strip().startswith("<" + tag + ">") and text.strip().endswith("</" + tag + ">")
+                   for tag in ("environment_context", "turn_aborted", "permissions instructions")):
+                return None
+            if text.startswith("# AGENTS.md instructions for ") and text.rstrip().endswith("</INSTRUCTIONS>"):
+                return None
         # Providers can reuse message ids after a resume. The append-only source
         # offset distinguishes these messages while remaining stable on rereads.
         result = {"id": str(offset), "role": role, "markdown": text,
@@ -194,12 +201,15 @@ def page(stream, stat, source, kind, sid, raw="", direction="newer"):
 
 def read(session, raw="", direction="newer"):
     from native import STORE, alive, command
+    import codex_shared
     empty = {"availability": "unavailable", "source": None, "messages": []}
     if not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", session) or direction not in ("newer", "older"):
         return empty
     try:
-        pane, socket, name = command(["tmux", "display-message", "-p", "-t", session,
-                                      "#{pane_id}|#{socket_path}|#{session_name}"]).split("|", 2)
+        pane, socket, owner = codex_shared.active_pane(session)
+        if owner:
+            import codex_messages
+            return codex_messages.read(session, pane, socket, owner, raw, direction)
         candidates = []
         paths = sorted(STORE.glob("*.json"), key=lambda p: p.stat().st_mtime, reverse=True)[:64]
         for path in paths:
@@ -214,7 +224,7 @@ def read(session, raw="", direction="newer"):
                 candidates.append(record)
             except (OSError, ValueError, TypeError):
                 continue
-        if not candidates or name != session:
+        if not candidates:
             return empty
         record = max(candidates, key=lambda r: r["since"])
         if record.get("state", {}).get("event") == "SessionEnd":

@@ -69,7 +69,7 @@ def hook(record, state, p):
     event = p.get("hook_event_name")
     tracker = record.setdefault("foreground", {"tracked": False, "children": {}})
     tools = tracker.setdefault("tools", {})
-    if isinstance(p.get("transcript_path"), str):
+    if event not in ("SubagentStart", "SubagentStop") and isinstance(p.get("transcript_path"), str):
         tracker["transcript"] = p["transcript_path"]
     tool = str(p.get("tool_name", "")).removeprefix("functions.")
     call = p.get("tool_use_id")
@@ -119,13 +119,13 @@ def hook(record, state, p):
                 elif status in ("blocked", "budgetLimited", "usageLimited"):
                     state.apply({"type": "decision.open", "id": "goal"})
                 # Active, paused or unrecognized goals never count as complete.
-    elif event == "SubagentStart":
-        child = str(p.get("agent_id"))
+    elif event == "SubagentStart" and isinstance(p.get("agent_id"), str) and p["agent_id"]:
+        child = p["agent_id"]
         tracker["children"][child] = None
         tracker.get("childScans", {}).pop(child, None)
         state.apply({"type": "task.start", "id": "child:" + child})
-    elif event == "SubagentStop":
-        child = str(p.get("agent_id"))
+    elif event == "SubagentStop" and isinstance(p.get("agent_id"), str) and p["agent_id"]:
+        child = p["agent_id"]
         state.apply({"type": "task.start", "id": "child:" + child})
         tracker["children"][child] = p.get("agent_transcript_path")
         # SubagentStop itself can be blocked by another hook too.
@@ -144,10 +144,14 @@ def inspect(record, state, deadline=None):
     if ledger is not None:
         latest = ledger.get("latest") or {}
         candidate = record.get("candidate")
-        # A verified native task_complete can recover a missed Stop callback,
-        # including a late background-tool callback that cleared its candidate.
-        # An explicit user interrupt or a newer prompt still revokes the proof.
-        if (not candidate and record.get("turn") == latest.get("turn")
+        # A native completion can recover a missed Stop callback. A follow-up
+        # may supersede an older Stop, but never one whose turn is still ahead
+        # of the transcript writer.
+        prompt_turn = record.get("turn")
+        belongs_to_prompt = bool(prompt_turn and prompt_turn in (latest.get("turn"), latest.get("rootTurn")))
+        if ((not candidate or candidate in ledger.get("previousTurns", []))
+                and belongs_to_prompt
+                and latest.get("turn")
                 and latest.get("type") == "task_complete" and state.event != "interrupted"):
             candidate = record["candidate"] = latest["turn"]
         matches = bool(candidate and latest.get("turn") == candidate)
@@ -157,12 +161,12 @@ def inspect(record, state, deadline=None):
             state.tasks = set(ledger["tasks"])
             state.requests = {x for x in state.requests if not x.startswith("goal:") and x != "goal"}
             state.requests.update(ledger["requests"])
-            if ledger.get("error"):
+            if ledger.get("error") and (matches or belongs_to_prompt):
                 state.apply({"type": "error"})
             elif matches and latest.get("type") == "task_complete":
                 tracker["tools"] = {}
                 state.apply({"type": "stop", "known": True, "preserveRequests": True})
-            elif latest.get("type") == "task_started":
+            elif latest.get("type") == "task_started" and (state.running or belongs_to_prompt):
                 state.apply({"type": "activity"})
         else:
             # Unknown/replaying history is not evidence of a running monitor.
@@ -211,14 +215,17 @@ def inspect(record, state, deadline=None):
             and latest.get("turn_id") == candidate and not state.running):
         # view_image cannot outlive its calling turn. A missing image throws
         # after PreToolUse without emitting PostToolUse or an ImageView item in
-        # Codex 0.160 code mode. Retaining it as a monitor makes red permanent.
+        # some Codex builds. Retaining it as a monitor makes red permanent.
         for call, tool in list(tracker.get("tools", {}).items()):
             if tool.get("name") == "view_image":
                 state.apply({"type": "task.end", "id": "tool:" + call})
                 tracker["tools"].pop(call, None)
     if (candidate and tracker.get("tracked") and not state.running
             and latest and latest.get("type") == "task_complete" and latest.get("turn_id") == candidate):
-        state.apply({"type": "stop", "known": True, "preserveRequests": True})
+        if latest.get("error"):
+            state.apply({"type": "error"})
+        else:
+            state.apply({"type": "stop", "known": True, "preserveRequests": True})
     # Ephemeral status metadata for diagnostics, never transcript/tool content.
     record["completionDiagnostics"] = {
         "tracked": tracker.get("tracked") is True,

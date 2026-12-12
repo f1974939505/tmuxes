@@ -59,4 +59,37 @@ describe('terminal reuse without additional SSH logins', () => {
     expect(healthy.send.mock.calls.some((args: any[]) => Buffer.isBuffer(args[0]) && args[0].toString() === 'fresh output')).toBe(true);
   });
 
+  it('passive viewers cannot change PTY geometry and native resize acknowledges before geometry', async () => {
+    let output: (s: string) => void = () => {};
+    const resizeOrdered = vi.fn<(cols: number, rows: number, applied: () => void) => void>();
+    const proc = { onData: (cb: typeof output) => { output = cb; }, onExit: vi.fn(), resizeOrdered,
+      resize: vi.fn(), kill: vi.fn(), write: vi.fn() };
+    spawn.mockReturnValue(proc);
+    const active = browser(), passive = browser();
+    const session = new TerminalSession(active, { id: 'local', kind: 'local', label: 'local' }, 'work', 80, 24);
+    track(session); session.attach(passive, 120, 40);
+    await vi.waitFor(() => expect(passive.send).toHaveBeenCalledTimes(2));
+    const sendSize = (ws: typeof active, cols: number, claim = false) =>
+      ws.emit('message', JSON.stringify({ type: 'resize', cols, rows: 30, claim }), false);
+    sendSize(passive, 130);
+    expect(resizeOrdered).not.toHaveBeenCalled();
+    sendSize(active, 100);
+    sendSize(active, 101);
+    sendSize(active, 102);
+    expect(resizeOrdered.mock.calls.map(([cols]) => cols)).toEqual([100]);
+    active.send.mockClear();
+    output('before');
+    await vi.waitFor(() => expect(active.send).toHaveBeenCalledTimes(1));
+    resizeOrdered.mock.calls[0][2]();
+    output('after');
+    await vi.waitFor(() => expect(active.send).toHaveBeenCalledTimes(3));
+    const frames = active.send.mock.calls.map(([frame]: [string | Buffer]) =>
+      Buffer.isBuffer(frame) ? frame.toString() : JSON.parse(frame));
+    expect(frames).toEqual(['before', { type: 'geometry', cols: 100, rows: 30 }, 'after']);
+    expect(resizeOrdered.mock.calls.map(([cols]) => cols)).toEqual([100, 102]);
+    sendSize(passive, 130, true);
+    sendSize(active, 99);
+    resizeOrdered.mock.calls[1][2]();
+    await vi.waitFor(() => expect(resizeOrdered.mock.calls.map(([cols]) => cols)).toEqual([100, 102, 130]));
+  });
 });

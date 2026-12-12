@@ -3,6 +3,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import shlex
 import shutil
 import subprocess
@@ -49,6 +50,92 @@ def write_owned(path, content):
     os.replace(tmp.name, path)
 
 
+def replace_config(path, before, after):
+    if before == after:
+        return
+    if before is not None:
+        backup = path.with_name(path.name + ".tmuxes-" + hashlib.sha256(before).hexdigest()[:12] + ".bak")
+        if not backup.exists():
+            with os.fdopen(os.open(backup, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "wb") as stream:
+                stream.write(before)
+    with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as tmp:
+        tmp.write(after)
+    try:
+        current = path.read_bytes() if path.exists() else None
+        if current != before:
+            raise ValueError("Configuration changed during installation. Retry after editing finishes.")
+        os.replace(tmp.name, path)
+    finally:
+        Path(tmp.name).unlink(missing_ok=True)
+
+
+def codex_title(text):
+    """Edit just the title field. Verify all other TOML values when a parser is available."""
+    try:
+        import tomllib
+    except ImportError:
+        try:
+            import tomli as tomllib
+        except ImportError:
+            tomllib = None
+    parsed = tomllib.loads(text) if tomllib else None
+    if parsed is None and ('"""' in text or "'''" in text):
+        raise ValueError("Install tomli or use Python 3.11+ to update a multiline Codex configuration.")
+    section = re.search(r"""(?m)^[ \t]*\[\s*(?:tui|"tui"|'tui')\s*\][ \t]*(?:#[^\n]*)?(?:\n|$)""", text)
+    if parsed is None and re.search(r"""(?m)^\s*(?:tui|"tui"|'tui')\s*[.=]""", text):
+        raise ValueError("Use a [tui] table in config.toml or install tomli to validate dotted Codex settings.")
+    start = section.end() if section else len(text)
+    following = re.search(r"(?m)^[ \t]*\[\[?[ \t]*[\w\"'-]", text[start:])
+    end = start + following.start() if following else len(text)
+    key = re.search(r"""(?m)^[ \t]*(?:terminal_title|"terminal_title"|'terminal_title')[ \t]*=[ \t]*""", text[start:end])
+    defaults = ["activity", "thread-name", "project-name"]
+    if key:
+        left = start + key.end()
+        # Title items are simple kebab-case identifiers. Preserve inline comments
+        # outside the array and never rewrite an ambiguous TOML expression.
+        match = re.match(r"""\[(?:\s|,|#[^\n]*|"[\w-]+"|'[\w-]+')*\]""", text[left:])
+        if not match:
+            raise ValueError("Cannot safely edit tui.terminal_title. Set it to [\"app-name\", \"session-id\"] in config.toml.")
+        right = left + match.end()
+        existing = re.findall(r"""["']([\w-]+)["']""", re.sub(r"#[^\n]*", "", match[0]))
+    else:
+        left = right = start
+        existing = defaults
+    items = ["app-name", "session-id"] + [v for v in existing if v not in ("session-id", "thread-id", "app-name")]
+    if parsed is not None:
+        tui = parsed.setdefault("tui", {})
+        old = tui.get("terminal_title")
+        if isinstance(old, list) and old[:2] in (["app-name", "session-id"], ["app-name", "thread-id"]):
+            return text
+        if (old is not None and not key) or (key and old != existing):
+            raise ValueError("Unsupported Codex title layout. Set tui.terminal_title to [\"app-name\", \"session-id\"] in config.toml.")
+        tui["terminal_title"] = items
+    if key and not any(v in ("session-id", "thread-id", "app-name") for v in existing):
+        # Keep comments and formatting inside an existing custom array.
+        replacement = '["app-name", "session-id", ' + text[left + 1:right]
+    else:
+        replacement = json.dumps(items)
+    if not key:
+        prefix = "\n" if text[:left] and not text[:left].endswith("\n") else ""
+        replacement = prefix + ("" if section else "[tui]\n") + "terminal_title = " + replacement + "\n"
+    result = text[:left] + replacement + text[right:]
+    if parsed is not None and tomllib.loads(result) != parsed:
+        raise ValueError("Cannot preserve the existing Codex configuration.")
+    return result
+
+
+def merge_codex_title(path):
+    path = path.resolve()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    before = path.read_bytes() if path.exists() else None
+    text = (before or b"").decode("utf-8-sig")
+    after = codex_title(text.replace("\r\n", "\n"))
+    if "\r\n" in text:
+        after = after.replace("\n", "\r\n")
+    if after != text:
+        replace_config(path, before, after.encode("utf-8"))
+
+
 def merge_hooks(path, events, command):
     path.parent.mkdir(parents=True, exist_ok=True)
     before = path.read_bytes() if path.exists() else None
@@ -69,20 +156,7 @@ def merge_hooks(path, events, command):
         entries[:] = [g for g in entries if not (isinstance(g, dict) and g.get("hooks") == [])]
         entries.append({"hooks": [{"type": "command", "command": command, "timeout": 3}]})
     after = (json.dumps(config, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
-    if before == after:
-        return
-    if before is not None:
-        backup = path.with_name(path.name + ".tmuxes-" + hashlib.sha256(before).hexdigest()[:12] + ".bak")
-        if not backup.exists():
-            backup.write_bytes(before)
-            backup.chmod(0o600)
-    current = path.read_bytes() if path.exists() else None
-    if current != before:
-        raise ValueError("Configuration changed during installation; retry after editing finishes")
-    import tempfile
-    with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as tmp:
-        tmp.write(after)
-    os.replace(tmp.name, path)
+    replace_config(path, before, after)
 
 
 def install(kind):
@@ -94,7 +168,6 @@ def install(kind):
         if not shutil.which(kind):
             raise ValueError("OpenCode version check cannot find opencode in the interactive shell PATH; run the installer from the terminal where opencode works.")
         version = subprocess.check_output([kind, "--version"], text=True, timeout=5).strip()
-        import re
         major = re.search(r"\b(\d+)\.\d+\.\d+", version)
         if not major or int(major[1]) != 1:
             raise ValueError("This observer supports OpenCode v1. The v2 plugin API differs; configuration was left unchanged.")
@@ -118,9 +191,10 @@ def install(kind):
         message = "Restart Claude Code; ordinary claude commands now emit native status."
     elif kind == "codex":
         home = Path(os.environ.get("CODEX_HOME", str(HOME / ".codex")))
+        merge_codex_title(home / "config.toml")
         merge_hooks(home / "hooks.json", ("SessionStart", "UserPromptSubmit", "PreToolUse", "PostToolUse",
                                            "Stop", "SubagentStart", "SubagentStop", "Interrupt", "SessionEnd"), command)
-        message = "Review/trust the observer in /hooks. The toolbar runs codex --no-daemon directly. Codex 0.160 can rebuild current work from native records, including nested agents, background commands and goals; existing trusted hooks use the update immediately. Older versions may require restarting Codex after its work ends. Foreground process identity verifies the pane; unbound observations are discarded."
+        message = "Start codex again to show the thread ID in the terminal title. For codex --no-daemon, review and trust the observer in /hooks."
     elif kind == "opencode":
         home = Path(os.environ.get("XDG_CONFIG_HOME", str(HOME / ".config"))) / "opencode"
         content = f'''// {MARKER}

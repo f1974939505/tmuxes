@@ -45,12 +45,12 @@ class RolloutTests(unittest.TestCase):
         self.hook("UserPromptSubmit")
         self.write(ROOT, event("task_started"))
 
-    def make(self, thread, parent=None):
+    def make(self, thread, parent=None, version="0.160.0"):
         date = datetime.datetime.fromtimestamp(int(thread.replace("-", "")[:12], 16)/1000, datetime.timezone.utc)
         path = self.home / "sessions" / date.strftime("%Y/%m/%d") / ("rollout-fixture-" + thread + ".jsonl")
         path.parent.mkdir(parents=True, exist_ok=True)
         self.paths[thread] = path
-        meta = {"id": thread, "cli_version": "0.160.0"}
+        meta = {"id": thread, "cli_version": version}
         if parent:
             meta["source"] = {"subagent": {"thread_spawn": {"parent_thread_id": parent}}}
         self.write(thread, {"type": "session_meta", "payload": meta})
@@ -140,6 +140,32 @@ class RolloutTests(unittest.TestCase):
         self.assertEqual(self.inspect(), ("settling", ""))
         self.write(CHILD, event("task_started", turn_id="new"))
         self.assertEqual(self.inspect(), ("background", ""))
+
+    def test_resumed_root_and_newer_child_finish_after_last_automatic_turn(self):
+        self.make(ROOT, version="0.159.3")
+        self.make(CHILD, ROOT, version="0.171.0-alpha.13.2")
+        self.hook("SubagentStart", agent_id=CHILD)
+        self.hook("Stop")
+        self.write(ROOT, item("SubAgentActivity", kind="started", agent_thread_id=CHILD),
+            event("task_complete"), event("task_started", turn_id="followup", root_turn_id="turn"))
+        self.write(CHILD, event("task_started"), event("task_complete"))
+        self.hook("SubagentStop", agent_id=CHILD, transcript_path=str(self.paths[CHILD]),
+                  agent_transcript_path=str(self.paths[CHILD]))
+        self.assertEqual(self.inspect(), ("running", ""))
+        self.write(CHILD, item("CommandExecution", status="in_progress", process_id="101"))
+        self.write(ROOT, item("SubAgentActivity", kind="completed", agent_thread_id=CHILD),
+            event("task_complete", turn_id="followup", root_turn_id="turn"))
+        self.assertEqual(self.inspect(), ("background", ""))
+        self.write(CHILD, item("CommandExecution", status="completed", process_id="101", exit_code=0))
+        self.assertEqual(self.inspect(), ("settling", ""))
+        self.now += 2
+        self.assertEqual(self.state.snapshot(), ("idle", "done"))
+
+    def test_turn_complete_with_explicit_error_stays_error(self):
+        self.write(ROOT, event("task_complete", error={"message": "fixture failure"}))
+        self.assertEqual(self.inspect(), ("idle", "error"))
+        self.hook("UserPromptSubmit", turn_id="new")
+        self.assertEqual(self.inspect(), ("running", ""))
 
     def test_unknown_or_foreign_child_prevents_green(self):
         self.make(CHILD, "another-root")

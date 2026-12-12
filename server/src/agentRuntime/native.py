@@ -286,7 +286,8 @@ def report(kind, payload):
         event = payload.get("hook_event_name")
         # Reading stores only source metadata. Conversation content remains in
         # the agent's own transcript and is fetched only by an open reader.
-        if bound and isinstance(payload.get("transcript_path"), str):
+        child_hook = kind == "codex" and event in ("SubagentStart", "SubagentStop")
+        if bound and not child_hook and isinstance(payload.get("transcript_path"), str):
             record["reading"] = {"transcript": payload["transcript_path"],
                                  "cwd": payload.get("cwd") if isinstance(payload.get("cwd"), str) else ""}
         starting = event == "SessionStart" or payload.get("type") == "start"
@@ -313,6 +314,7 @@ def report(kind, payload):
             elif event == "UserPromptSubmit":
                 state.apply({"type": "start"})
                 record["turn"] = payload.get("turn_id")
+                record["submitted"] = time.time()
                 record.pop("candidate", None)
             elif event == "PreToolUse":
                 state.apply({"type": "activity"})
@@ -340,7 +342,7 @@ def report(kind, payload):
 
 class ReadOnlyCodex:
     """Connect only to an existing daemon. No start/resume/approval operations."""
-    METHODS = {"thread/read", "thread/turns/list", "thread/goal/get",
+    METHODS = {"thread/read", "thread/loaded/list", "thread/items/list", "thread/turns/list", "thread/goal/get",
                "thread/list", "thread/backgroundTerminals/list"}
 
     def __init__(self, home, deadline=None, endpoint=None):
@@ -367,6 +369,10 @@ class ReadOnlyCodex:
         key = "observe-" + str(self.counter)
         self.ws.send({"id": key, "method": method, "params": params})
         for _ in range(100):
+            remaining = self.deadline - time.monotonic()
+            if remaining <= 0:
+                raise ValueError("Observation budget exceeded")
+            self.ws.conn.settimeout(min(remaining, 0.5))
             msg = self.ws.receive()
             if msg.get("id") == key and not msg.get("method"):
                 if "error" in msg or not isinstance(msg.get("result"), dict):
@@ -384,10 +390,19 @@ class ReadOnlyCodex:
         self.ws.file.close()
 
 
-def inspect_codex(record, client):
+def latest_turn(client, tid):
+    turns = client.request("thread/turns/list", {"threadId": tid, "limit": 1,
+                           "sortDirection": "desc", "itemsView": "notLoaded"})["data"]
+    return turns[0] if turns else {}
+
+
+def inspect_codex(record, client, thread=None, latest=None):
     state = restore(record["state"])
     tid = record["id"]
-    thread = client.request("thread/read", {"threadId": tid})["thread"]
+    if thread is None:
+        thread = client.request("thread/read", {"threadId": tid})["thread"]
+    if thread.get("id") != tid:
+        raise ValueError("Thread identity changed")
     status = thread.get("status", {})
     if status.get("type") == "active":
         state.apply({"type": "start"})
@@ -403,13 +418,13 @@ def inspect_codex(record, client):
         if not record.get("turn") and not record.get("candidate"):
             state.apply({"type": "reset"})
             return state
-        turns = client.request("thread/turns/list", {"threadId": tid, "limit": 1, "sortDirection": "desc", "itemsView": "notLoaded"})["data"]
-        latest = turns[0] if turns else {}
+        if latest is None:
+            latest = latest_turn(client, tid)
         if latest.get("id") == record.get("turn") and latest.get("status") == "failed":
             state.apply({"type": "error"})
         elif record.get("candidate") and latest.get("id") == record["candidate"] and latest.get("status") == "completed":
             goal = client.request("thread/goal/get", {"threadId": tid})["goal"]
-            children = client.request("thread/list", {"ancestorThreadId": tid, "limit": 100,
+            children = client.request("thread/list", {"ancestorThreadId": tid, "limit": 100, "modelProviders": [],
                                                       "sourceKinds": ["subAgent", "subAgentReview", "subAgentCompact",
                                                                       "subAgentThreadSpawn", "subAgentOther"]})
             if children.get("nextCursor"):
@@ -421,6 +436,9 @@ def inspect_codex(record, client):
                 elif child.get("status", {}).get("type") not in ("idle", "notLoaded"):
                     raise ValueError("Unknown child state")
             for node in [thread] + children["data"]:
+                if node["status"]["type"] == "notLoaded":
+                    # Unloaded descendants have no live terminal service.
+                    continue
                 terms = client.request("thread/backgroundTerminals/list", {"threadId": node["id"], "limit": 100})
                 if terms.get("nextCursor"):
                     raise ValueError("Incomplete background terminals")
@@ -432,7 +450,7 @@ def inspect_codex(record, client):
             if goal and goal.get("status") == "paused":
                 raise ValueError("Paused goal is not completion")
             check = client.request("thread/read", {"threadId": tid})["thread"]
-            if check.get("status", {}).get("type") != "idle":
+            if check.get("id") != tid or check.get("status", {}).get("type") != "idle":
                 raise ValueError("Root changed during observation")
             state.apply({"type": "tasks", "ids": tasks, "known": True})
             state.apply({"type": "stop", "known": True})
@@ -446,18 +464,15 @@ def inspect_codex(record, client):
 
 
 def snapshot():
-    sessions = []
+    import codex_shared
     fmt = "#{session_windows}|#{session_attached}|#{session_created}|#{session_activity}|#{@tmuxes_agent}|#{session_name}"
     result = subprocess.run(["tmux", "list-sessions", "-F", fmt], capture_output=True, text=True, timeout=3)
     if result.returncode:
         if any(x in result.stderr for x in ("no server running", "no sessions", "error connecting")):
             return {"raw": "", "observers": []}
         raise ValueError(result.stderr.strip())
-    panes = {}
-    for row in command(["tmux", "list-panes", "-a", "-F", "#{pane_id}|#{socket_path}|#{window_index}|#{window_active}|#{pane_active}|#{session_name}"]).splitlines():
-        pane, sock, window, window_active, pane_active, name = row.split("|", 5)
-        panes[(sock, pane)] = {"name": name, "window": window, "pane": pane,
-                               "active": window_active == "1" and pane_active == "1"}
+    panes = codex_shared.panes()
+    submissions = {}
     records = []
     collected = {}
     clients = {}
@@ -471,6 +486,8 @@ def snapshot():
                 bound = record.get("binding") or {}
                 if record.get("kind") == "codex" and bound.get("proof") not in (
                         "dedicated-codex-v1", "foreground-codex-v1", "foreground-direct-v1"):
+                    if not bound and record.get("turn") and record.get("submitted"):
+                        submissions[(record["scope"], record["id"])] = (record["turn"], record["submitted"])
                     collected[record["key"]] = (path, record.get("updated"), record.get("since"))
                     continue
                 # A live pane may stay idle/monitoring for days. Age cannot
@@ -595,6 +612,7 @@ def snapshot():
                 pass
     for record in records:
         record.pop("bindingKey", None)
+    records.extend(codex_shared.observations(panes, submissions, deadline))
     return {"raw": result.stdout, "observers": records}
 
 
@@ -636,4 +654,5 @@ def main():
 
 
 if __name__ == "__main__":
+    sys.modules["native"] = sys.modules[__name__]
     main()

@@ -4,7 +4,7 @@ export interface TmuxSocket {
   /** Send raw keystrokes (as a binary frame, per the server protocol). */
   sendInput(data: string): void;
   sendBinaryInput(data: string): void;
-  resize(cols: number, rows: number): void;
+  resize(cols: number, rows: number, claim?: boolean): void;
   close(): void;
 }
 
@@ -23,7 +23,7 @@ export function createTmuxSocket(url: string, cb: TmuxSocketCallbacks): TmuxSock
   const ws = new WebSocket(url);
   ws.binaryType = 'arraybuffer';
   let ready = false;
-  let pendingResize: { cols: number; rows: number } | undefined;
+  let pendingResize: { cols: number; rows: number; claim?: boolean } | undefined;
   const flushResize = () => {
     if (!ready || ws.readyState !== WebSocket.OPEN || !pendingResize) return;
     ws.send(JSON.stringify({ type: 'resize', ...pendingResize }));
@@ -55,8 +55,8 @@ export function createTmuxSocket(url: string, cb: TmuxSocketCallbacks): TmuxSock
     sendBinaryInput(data) {
       if (ws.readyState === WebSocket.OPEN) ws.send(Uint8Array.from(data, c => c.charCodeAt(0) & 255));
     },
-    resize(cols, rows) {
-      pendingResize = { cols, rows };
+    resize(cols, rows, claim) {
+      pendingResize = { cols, rows, claim: claim || pendingResize?.claim };
       flushResize(); // the server accepts controls only after restoring the screen
     },
     close() {

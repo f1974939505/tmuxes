@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import type { AttentionReason, NativeObserver, SessionInfo, Selection, Target } from '../types';
-import { api, ApiError } from '../api';
+import { api, ApiError, notifyTargetConnected } from '../api';
 import { isValidSessionName } from '../util';
 import { useFolders } from '../folders';
 import { useAttention } from '../attention';
@@ -47,9 +47,9 @@ export function TargetGroup({ target, selection, nowMs, select }: Props) {
 
   // Avoid overlapping fetches when a poll and a manual refresh race.
   const inFlight = useRef(false);
-  // Avoid repeated SSH login failures that can look like brute-force attempts.
-  // Server also latches failures; only explicit Connect can establish SSH.
+  // While offline, check only in-memory connection state on the local server.
   const pollingPaused = useRef(false);
+  const reconnecting = useRef(false);
   // Last-seen agent hook event key per session; first sight is a baseline.
   const lastAgentEvent = useRef<Map<string, string>>(new Map());
   // PermissionRequest can be auto-reviewed by the agent and disappear quickly.
@@ -115,17 +115,29 @@ export function TargetGroup({ target, selection, nowMs, select }: Props) {
   );
 
   const refresh = useCallback(async () => {
-    if (pollingPaused.current) return;
-    if (inFlight.current) return;
+    if (inFlight.current || reconnecting.current) return;
     inFlight.current = true;
-    setLoading(true);
     try {
+      const wasPaused = pollingPaused.current;
+      if (wasPaused) {
+        const { status } = await api.getTargetConnection(target.id);
+        if (status !== 'connected') {
+          setError(previous => {
+            if (status === 'connecting') return t.sshRecovering;
+            return previous && previous !== t.sshRecovering ? previous : t.sshOffline;
+          });
+          return;
+        }
+      }
+      setLoading(true);
       const { sessions, observers } = await api.getSessions(target.id);
+      pollingPaused.current = false;
       setSessions(sessions);
       setObservers(observers ?? []);
       setSshReady(true);
       detectAttention(sessions);
       setError(null);
+      if (wasPaused) notifyTargetConnected(target.id);
     } catch (e) {
       setSshReady(false);
       setError(e instanceof ApiError ? e.message : t.failedListSessions);
@@ -134,29 +146,33 @@ export function TargetGroup({ target, selection, nowMs, select }: Props) {
       setLoading(false);
       inFlight.current = false;
     }
-  }, [target.id, target.kind, detectAttention, t.failedListSessions]);
+  }, [target.id, target.kind, detectAttention, t.failedListSessions, t.sshRecovering, t.sshOffline]);
 
   const manualReconnect = useCallback(async () => {
+    if (reconnecting.current) return;
+    reconnecting.current = true;
     setLoading(true);
     try {
       await api.connectTarget(target.id);
       pollingPaused.current = false;
       setError(null);
-      await refresh();
     } catch (e) {
       setSshReady(false);
       pollingPaused.current = true;
       setError(e instanceof Error ? e.message : t.failedListSessions);
-    } finally { setLoading(false); }
+    } finally {
+      reconnecting.current = false;
+      setLoading(false);
+    }
+    if (!pollingPaused.current) await refresh();
   }, [refresh, target.id, t.failedListSessions]);
 
   useEffect(() => {
-    if (!expanded) return;
-    pollingPaused.current = false;
+    if (!expanded && (target.kind !== 'ssh' || selection?.targetId !== target.id)) return;
     void refresh();
     const id = window.setInterval(() => void refresh(), POLL_MS);
     return () => window.clearInterval(id);
-  }, [expanded, refresh]);
+  }, [expanded, refresh, selection?.targetId, target.id, target.kind]);
 
   const submitCreate = async () => {
     const name = newName.trim();

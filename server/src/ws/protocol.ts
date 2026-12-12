@@ -4,7 +4,7 @@
 export type SshState = 'hostkey' | 'authfail' | 'refused' | 'timeout';
 
 export type ClientControl =
-  | { type: 'resize'; cols: number; rows: number }
+  | { type: 'resize'; cols: number; rows: number; claim?: boolean }
   | { type: 'ping' };
 
 export type ServerControl =

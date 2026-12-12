@@ -4,6 +4,17 @@
 
 [Current features and latest source changes](./README.en.md#-changelog). Entries below describe their original versions; use the README for current connection, safety and integration behavior.
 
+### 0.1.31 (2026-11-27)
+
+- **Codex completion alerts:** verify the latest related turn and subagent background work using session identity and native record structure. Resumed records from older versions remain compatible.
+- **One SSH recovery attempt:** try once after an established management connection drops. A failed recovery can be followed by a manual reconnect.
+- **Terminal character alignment:** multiple viewers share the actual PTY dimensions, and rapid resizes keep geometry changes ordered with terminal output.
+
+### 0.1.30 (2026-11-15)
+
+- **Read resumed Codex sessions:** validate the record header, session ID and recognized message shape rather than restricting the CLI version that originally created the transcript. Resumed older records and upgraded Codex sessions can use the same supported message format. Active pane / process ownership checks, incremental reads, pagination and existing management connection reuse remain in place.
+- **Stable PDF fit to panel:** reserve scrollbar space so pages near the panel height boundary do not repeatedly change scale, flicker or redraw. Fixed zoom, continuous scrolling and text selection remain available.
+
 ### 0.1.29 (2026-10-22)
 
 - **Retain live selections:** moving the pointer after releasing the left mouse button no longer clears selected text. Repeated declarations of the same mouse mode also preserve selection, so you can move to the toolbar or open the right-click menu to copy.

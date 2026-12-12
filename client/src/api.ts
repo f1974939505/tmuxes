@@ -46,6 +46,10 @@ export class ApiError extends Error {
   }
 }
 
+export function notifyTargetConnected(targetId: string): void {
+  window.dispatchEvent(new CustomEvent('tmuxes:target-connected', { detail: { targetId } }));
+}
+
 export const api = {
   getMessages(targetId: string, session: string, cursor?: string, direction: 'newer' | 'older' = 'newer', signal?: AbortSignal): Promise<AgentMessages> {
     const qs = new URLSearchParams({ direction });
@@ -54,9 +58,12 @@ export const api = {
   },
   connectTarget(targetId: string): Promise<{ ok: true }> {
     return request<{ ok: true }>(`/api/targets/${encodeURIComponent(targetId)}/connect`, { method: 'POST' }).then(result => {
-      window.dispatchEvent(new CustomEvent('tmuxes:target-connected', { detail: { targetId } }));
+      notifyTargetConnected(targetId);
       return result;
     });
+  },
+  getTargetConnection(targetId: string): Promise<{ status: 'connected' | 'connecting' | 'offline' }> {
+    return request(`/api/targets/${encodeURIComponent(targetId)}/connection`);
   },
   getTargets(): Promise<{ targets: Target[] }> {
     return request('/api/targets');
