@@ -1,10 +1,24 @@
-# tmuxes
+<div align="center">
 
-**简体中文** · [English](https://github.com/f1974939505/tmuxes/blob/main/README.en.md)　[![npm 版本](https://img.shields.io/npm/v/tmuxes?style=flat-square&logo=npm&color=CB3837)](https://www.npmjs.com/package/tmuxes)
+# 🖥️ tmuxes
 
-**在一个浏览器标签页里，管理本机、WSL 和 SSH 主机上的 tmux 会话。**
+**简体中文** ｜ [English](https://github.com/f1974939505/tmuxes/blob/main/README.en.md)
 
-让 Codex 在远端跑测试，切回本地看 Claude Code 的改动。哪个会话需要你回答、哪里出了错、哪些任务已经完成，左栏里都能看到。点击输出里的文件路径，就能在终端旁边看图、读 PDF 或核对公式。
+### 一个浏览器标签页，掌控一整群 CLI coding agent。
+
+**Claude Code · Codex · OpenCode · Hermes**
+
+<p>
+<a href="https://www.npmjs.com/package/tmuxes"><img alt="npm" src="https://img.shields.io/npm/v/tmuxes?style=flat-square&logo=npm&color=CB3837"></a>&nbsp;<img alt="tmux 3.x" src="https://img.shields.io/badge/tmux-3.x-1BB91F?style=flat-square&logo=tmux&logoColor=white">
+<img alt="Linux, macOS, Windows 11" src="https://img.shields.io/badge/platform-Linux%20%7C%20macOS%20%7C%20Windows%2011-2b2b2b?style=flat-square">
+<br>
+<img alt="Node.js 22 / 24" src="https://img.shields.io/badge/Node.js-22%20%7C%2024-339933?style=flat-square&logo=nodedotjs&logoColor=white">&nbsp;<img alt="React 19" src="https://img.shields.io/badge/React-19-61DAFB?style=flat-square&logo=react&logoColor=black">
+<img alt="TypeScript 5" src="https://img.shields.io/badge/TypeScript-5-3178C6?style=flat-square&logo=typescript&logoColor=white">&nbsp;<img alt="Vite 8" src="https://img.shields.io/badge/Vite-8-646CFF?style=flat-square&logo=vite&logoColor=white">&nbsp;<img alt="xterm.js 6" src="https://img.shields.io/badge/xterm.js-6-1f6feb?style=flat-square">
+</p>
+
+<sub>🌐&nbsp;本地 · SSH · WSL　🔔&nbsp;任务提醒　📖&nbsp;公式预览　🔀&nbsp;Git&nbsp;差异</sub>
+
+</div>
 
 ```bash
 npx --yes tmuxes@latest
@@ -12,7 +26,11 @@ npx --yes tmuxes@latest
 
 需要 Node.js 22.x（22.12 起）或 24.x，以及 npm 10+。启动后自动打开 [127.0.0.1:7420](http://127.0.0.1:7420)。
 
-[快速开始](#快速开始) · [接入 Agent](#接入-agent) · [阅读与文件](#阅读与文件) · [Git](#git-面板) · [终端操作](#终端操作) · [SSH 连接](#ssh-连接) · [常见问题](#常见问题) · [源码运行](#从源码运行) · [更新日志](#-更新日志)
+<div align="center">
+
+[快速开始](#-快速开始) · [接入&nbsp;Agent](#-接入-agent) · [阅读与文件](#-阅读与文件) · [Git](#-git-面板) · [终端操作](#-终端操作) · [SSH](#-ssh-连接) · [常见问题](#-常见问题) · [源码运行](#-从源码运行) · [更新日志](#-更新日志) · [关于作者](#-关于作者)
+
+</div>
 
 <picture>
   <source media="(prefers-reduced-motion: reduce)" srcset="https://raw.githubusercontent.com/f1974939505/tmuxes/main/fig/fig1.png">
@@ -21,7 +39,7 @@ npx --yes tmuxes@latest
 
 *19 秒演示 · 从处理 Claude Code 的决策提醒到打开 Codex 生成的 PDF。演示和截图均使用虚构数据。* [查看静态图](https://raw.githubusercontent.com/f1974939505/tmuxes/main/fig/fig1.png)
 
-## 快速开始
+## 🚀 快速开始
 
 1. **展开目标。** 左栏中的目标默认收起。点击本地机器、WSL 发行版或 SSH 主机。首次使用 SSH 时点击「连接 / 重连」。
 2. **打开会话。** 选中已有会话，或点「+ 会话」创建一个。名称可留空。自定义名称最长 64 个字符，可用英文字母、数字、`_` 和 `-`。
@@ -68,7 +86,7 @@ npx --yes tmuxes@latest --port 8080 --no-open
 
 > **仅供可信的本机用户使用。** 服务只监听 `127.0.0.1`，没有登录验证。能访问页面的人可以操作真实 shell。请勿用反向代理、隧道或端口转发共享服务。[安全说明](https://github.com/f1974939505/tmuxes/blob/main/SECURITY.md)
 
-## 接入 Agent
+## 🔔 接入 Agent
 
 请在运行 Agent 的机器上准备好 tmux、Python 3.9+（`python3`）和对应 CLI。安装器读取交互式 shell 的 `PATH` 和配置目录，合并配置并备份改动前的文件。
 
@@ -128,7 +146,7 @@ npx --yes tmuxes@latest --port 8080 --no-open
 
 </details>
 
-## 阅读与文件
+## 📖 阅读与文件
 
 **读回答。** 点击终端上方的「Agent 阅读」，从当前窗格的最新问答开始。向上滚动暂停跟随，用「加载更早消息」查看历史，点击「回到最新」恢复跟随。其他 Agent 或暂时无法关联的会话，也可以直接拖选输出，点击「渲染选中文本」。
 
@@ -162,14 +180,14 @@ Markdown 和 Agent 阅读支持表格、代码块、`$...$`、`$$...$$`、`\(...
 
 </details>
 
-### Git 面板
+### 🔀 Git 面板
 
 在左栏下方切换到 **Git**，查看当前仓库的并排差异、提交历史和上游新提交。点击文件看差异，点击提交看完整补丁。Git 面板按需刷新，认证沿用目标机器的配置。
 
 - **Commit 会提交整个仓库的改动。** 确认后执行 `git add -A` 和 `git commit`。如需只提交部分文件，请使用终端。
 - **Sync** 依次执行 `git fetch --prune`、`git pull --ff-only`，需要时执行 `git push`。也可单独执行这些操作或切换分支。
 
-## 终端操作
+## 💻 终端操作
 
 | 想做什么 | 默认操作 |
 | --- | --- |
@@ -182,7 +200,7 @@ Markdown 和 Agent 阅读支持表格、代码块、`$...$`、`$$...$$`、`\(...
 
 在「设置」里可以调整侧栏、终端和查看器的字号、选中自动复制和右键行为。拖动分隔条可调整会话列表和文件区的高度。同一会话可在多个浏览器标签页中使用，最近获得焦点的终端决定窗口尺寸。
 
-## SSH 连接
+## 🌐 SSH 连接
 
 tmuxes 从 `~/.ssh/config` 读取具体的 `Host` 别名，跳过通配符。先在系统终端配置好密钥和主机信任，再展开对应目标，点击「连接 / 重连」。也可以在启动时指定额外主机。
 
@@ -199,7 +217,7 @@ npx --yes tmuxes@latest
 
 手动建立的管理连接遇到传输中断，服务端约 5 秒后尝试恢复一次。首次连接失败、认证或主机密钥错误、命令超时、替代连接失败或再次中断时，都需要手动重连。交互终端断开后也需要点击重连。
 
-## 常见问题
+## ❓ 常见问题
 
 <details>
 <summary>为什么找不到「Agent 状态接入」或看不到回答？</summary>
@@ -237,7 +255,7 @@ LC_ALL=C.UTF-8 tmux -L tmuxes-utf8 -u new-session -s check
 
 </details>
 
-## 从源码运行
+## 🔧 从源码运行
 
 进入仓库根目录后，Windows 用户可双击 `start.cmd`，macOS 用户可双击 `start.command`，Linux 可运行 `./start.sh`。也可以手动执行以下命令。
 
@@ -267,6 +285,18 @@ npm start
 
 [查看 0.1.31 及更早版本](https://github.com/f1974939505/tmuxes/blob/main/CHANGELOG.md)
 
-## 为什么做 tmuxes
+<div align="center">
+<sub>用 React、TypeScript、node-pty &amp; xterm.js 打造 —— 外加大量 tmux。盯娃愉快。🤖</sub>
+</div>
 
-做 tmuxes 的起因很简单。几个 Agent 同时跑起来，我总得在一堆终端里翻来翻去，找出哪个窗口在等我。现在我可以一边看计算结果，一边等它们来提醒我。
+## 🧑‍🔬 关于作者
+
+> 嗨，我是这个项目的作者 👋
+>
+> 中国科学技术大学（USTC）理论物理在读博士，白天的日常是和**多体场论可解释的费米超流理论**（这玩意是用来研究和解释高温超导的），还有一大坨**高性能数值计算**代码贴身肉搏 ⚛️。
+>
+> 这个小工具其实是被一堆 agent 终端搞到头大之后的「自救产物」—— 既然每天都要盯一群 CLI agent 干活，那干脆给它们造个顺手的指挥台 😎。
+>
+> 如果你也对这些感兴趣（物理也好、代码也好），或者想一起折腾这个开源项目，随时来找我玩 📮
+>
+> **📧 junruwu@mail.ustc.edu.cn**
