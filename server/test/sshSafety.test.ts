@@ -37,7 +37,7 @@ describe('SSH cluster iron rule (mock processes, no network)', () => {
     const child = fakeSsh();
     child.stdin.write.mockImplementation((script: string) => {
       const id = script.match(/__TMUXES_BEGIN_([a-f0-9]+)__/)! [1];
-      const output = script.includes('stat -c') ? '4|2026-10-13 00:00:00.000000|1' : script.includes('dd if=') ? Buffer.from([0, 255, 128, 12]).toString('base64') : script.includes('messages') ? JSON.stringify({ availability: 'ready', source: 'bound', messages: [] }) : '';
+      const output = script.includes('dd if=') ? Buffer.from([0, 255, 128, 12]) : script.includes('stat -c') ? '4|2026-10-13 00:00:00.000000|1' : script.includes('messages') ? JSON.stringify({ availability: 'ready', source: 'bound', messages: [] }) : '';
       queueMicrotask(() => child.stdout.emit('data', Buffer.from(`\n__TMUXES_BEGIN_${id}__\n0\n${Buffer.from(output).toString('base64')}\n__TMUXES_STDERR_${id}__\n\n__TMUXES_END_${id}__\n`)));
     });
     spawn.mockReturnValue(child);
@@ -226,4 +226,26 @@ describe('SSH cluster iron rule (mock processes, no network)', () => {
     expect(spawn).toHaveBeenCalledTimes(2);
     ssh.disposeSshTargets();
   });
+});
+
+it('coalesces connection attempts, prioritizes switches and skips cancelled queued jobs', async () => {
+  const child = fakeSsh(); spawn.mockReturnValue(child);
+  const ssh = await import('../src/sshManagement.js');
+  await ssh.connectSshTarget(target);
+  const firstWrite = child.stdin.write.getMockImplementation();
+  let resume = () => {};
+  child.stdin.write.mockImplementationOnce((script: string) => {
+    resume = () => firstWrite(script); return true;
+  });
+  const abort = new AbortController();
+  const run = (label: string, opts = {}) => ssh.runSshManagementCommand(target, 'ssh', ['cluster', label], opts);
+  const tasks = [run('hold'), run('bulk-one', { priority: 'bulk' }),
+    run('obsolete', { signal: abort.signal }), run('switch-view', { priority: 'control' })];
+  abort.abort(); resume();
+  const results = await Promise.all(tasks);
+  expect(results.map(x => x.code)).toEqual([0, 0, 1, 0]);
+  expect(child.stdin.write.mock.calls[2][0]).toContain('switch-view');
+  expect(child.stdin.write.mock.calls[3][0]).toContain('bulk-one');
+  expect(spawn).toHaveBeenCalledTimes(1);
+  ssh.disposeSshTargets();
 });

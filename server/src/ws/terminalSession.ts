@@ -1,3 +1,6 @@
+import { randomUUID } from 'node:crypto';
+import { ClientSwitchError, controlClient } from '../tmux/client.js';
+import { isExistingSessionName } from '../validate.js';
 import { rawInput } from './rawInput.js';
 import { spawnPty, type PtyProcess } from '../ptyProcess.js';
 import { homedir } from 'node:os';
@@ -15,8 +18,39 @@ const HEARTBEAT_MS = 30_000;
 const HIGH_WATER = 1 << 20; // slow viewers never pause the PTY
 const KILL_GRACE_MS = 2_000;
 
-/** One persistent PTY per target/session, shared across browser connections. */
+interface SwitchRequest { session: string; seq: number; identity?: string }
+const MAX_BACKLOG = 4 * HIGH_WATER;
+
+/** A verified view reuses the same tmux client across sessions. Legacy clients
+ * and targets without process identity support retain session-based reuse. */
 export class TerminalSession {
+  private readonly token?: string;
+  private initialized = false;
+  private owned?: { clientPid: number; serverPid: number };
+  private version = 0;
+  private firstDataTimer?: NodeJS.Timeout;
+  private readonly diagnosticId = randomUUID().slice(0, 8);
+  get starting(): boolean { return !this.disposed && !this.initialized && !!this.view; }
+  /** Bind poll results to this exact attachment and switch generation. */
+  movementWatcher() {
+    const owned = this.owned, version = this.version;
+    if (!owned || this.blocked || this.disposed || !this.clients.size) return undefined;
+    return (pid: number, server: number, session: string, identity: string) => {
+      if (pid !== owned.clientPid || server !== owned.serverPid || this.version !== version ||
+          this.blocked || this.disposed || this.session === session || !isExistingSessionName(session)) return;
+      this.rename(session);
+      this.version++;
+      this.sendControl({ type: 'moved', session, identity });
+    };
+  }
+  private switching = false;
+  private wanted?: SwitchRequest;
+  private pendingControl?: AbortController;
+  private blocked = false;
+  private readonly viewers = new Map<WebSocket, { outstanding: number; skipped: boolean; restoring: boolean }>();
+  get idle(): boolean { return !this.disposed && !this.clients.size && !this.pendingClients.size && !this.switching; }
+  get targetId(): string { return this.target.id; }
+
   private readonly ptyProc: PtyProcess;
   private disposed = false;
   private clients = new Map<WebSocket, boolean>();
@@ -38,13 +72,18 @@ export class TerminalSession {
     private session: string,
     cols: number,
     rows: number,
+    public view?: string,
+    identity?: string,
   ) {
     this.key = `${target.id}/${session}`;
     this.sshGeneration = sshConnectionGeneration(target);
-    this.screen = new TerminalScreen(cols, rows);
+    this.screen = new TerminalScreen(cols, rows, paused => {
+      if (paused) this.ptyProc.pause?.(); else this.ptyProc.resume?.();
+    });
     this.sshScanBudget = target.kind === 'ssh' ? 8192 : 0;
 
-    const { file, args } = attachArgv(target, session);
+    this.token = view ? randomUUID() : undefined;
+    const { file, args } = attachArgv(target, session, this.token);
     // node-pty on Windows needs a full exe path (no PATH/.exe resolution).
     this.ptyProc = spawnPty(resolveExecutable(file), args, {
       name: 'xterm-256color',
@@ -54,18 +93,25 @@ export class TerminalSession {
       env: { ...process.env, TERM: 'xterm-256color' },
     });
 
+    log.info(`terminal open id=${this.diagnosticId} kind=${target.kind} mode=${view ? 'view' : 'session'}`);
     this.ptyProc.onData((data) => this.onPtyData(data));
     this.ptyProc.onExit(({ exitCode }) => this.onPtyExit(exitCode));
 
     this.heartbeat = setInterval(() => this.tick(), HEARTBEAT_MS);
-    this.attach(ws, cols, rows);
+    this.attach(ws, cols, rows, session, identity);
   }
 
   /** Browser remounts and tab switches reuse the PTY instead of reopening SSH. */
-  attach(ws: WebSocket, cols: number, rows: number): void {
+  attach(ws: WebSocket, cols: number, rows: number, session = this.session, identity?: string): void {
     if (this.disposed) { ws.close(); return; }
     ws.on('message', (data, isBinary) => { if (this.clients.has(ws)) this.onClientMessage(ws, data, isBinary); });
     this.pendingClients.add(ws);
+    if (this.view) {
+      this.blocked = true;
+      this.version++;
+      this.wanted = { session, identity, seq: 0 };
+      this.viewers.set(ws, { outstanding: 0, skipped: false, restoring: false });
+    }
     this.sizes.set(ws, { cols, rows });
     const detach = () => this.detach(ws);
     ws.on('close', detach);
@@ -78,15 +124,47 @@ export class TerminalSession {
       if (!screen) { this.detach(ws); ws.close(1011, 'Terminal snapshot unavailable'); return; }
       ws.send(JSON.stringify({ type: 'restore', ...screen }));
       this.clients.set(ws, true);
-      ws.send(JSON.stringify({ type: 'ready', target: this.target.id, session: this.session }));
+      if (this.view) void this.switchView();
+      else ws.send(JSON.stringify({ type: 'ready', target: this.target.id, session: this.session }));
     });
   }
 
   private detach(ws: WebSocket): void {
     this.clients.delete(ws);
+    this.viewers.delete(ws);
     this.pendingClients.delete(ws);
     this.sizes.delete(ws);
     if (this.sizeOwner === ws) this.sizeOwner = undefined;
+  }
+
+  private async switchView(): Promise<void> {
+    if (!this.token || this.switching || this.disposed || !this.initialized || !this.clients.size) return;
+    this.switching = true;
+    try {
+      while (this.wanted && this.clients.size && !this.disposed) {
+        const request = this.wanted;
+        this.wanted = undefined;
+        const controller = this.pendingControl = new AbortController();
+        try {
+          const info = await controlClient(this.target, this.token, request.session, request.identity ?? '',
+            request.session === this.session && !request.seq ? 'verify' : 'switch', controller.signal, this.owned?.clientPid);
+          if (this.disposed) return;
+          this.owned = info;
+          this.sshScanBudget = 0;
+          this.sshFailure = undefined;
+          this.rename(request.session);
+          if (this.wanted || !this.clients.size) continue;
+          this.blocked = false;
+          this.sendControl({ type: 'ready', target: this.target.id, session: this.session, seq: request.seq, ...info });
+        } catch (error) {
+          if (!this.wanted && !this.disposed) {
+            this.sendControl({ type: 'switchFailed', seq: request.seq,
+              reason: error instanceof ClientSwitchError ? error.reason : 'unavailable',
+              message: error instanceof ClientSwitchError ? error.message : 'Terminal control unavailable.' });
+          }
+        } finally { this.pendingControl = undefined; }
+      }
+    } finally { this.switching = false; }
   }
 
   rename(session: string): void {
@@ -95,6 +173,19 @@ export class TerminalSession {
   }
 
   private onPtyData(data: string): void {
+    if (this.disposed) return;
+    if (this.view && !this.initialized) {
+      const ready = () => {
+        if (this.disposed || this.initialized) return;
+        this.initialized = true;
+        clearTimeout(this.firstDataTimer);
+        void this.switchView();
+      };
+      // OpenSSH and ConPTY may emit a banner before the remote client exists.
+      if (/\x1b\[\?(?:1049|100[0236])h/.test(data)) ready();
+      else this.firstDataTimer ??= setTimeout(ready, 1500);
+    }
+    if (data.includes('\x1b[?1049h')) this.sshScanBudget = 0;
     if (this.sshScanBudget > 0) {
       this.sshScanBudget -= data.length;
       const ssh = classifySsh(data);
@@ -104,7 +195,7 @@ export class TerminalSession {
       }
     }
     if (!this.screen.write(data, () => this.sendBinary(Buffer.from(data, 'utf8')))) {
-      log.warn(`Terminal parser overloaded: ${this.key}; no automatic reconnect`);
+      log.warn(`Terminal parser overloaded id=${this.diagnosticId}; no automatic reconnect`);
       this.dispose();
     }
   }
@@ -114,6 +205,7 @@ export class TerminalSession {
     // or a separate terminal's network failure must not kill that channel
     // before it can report the disconnect and arrange its single recovery.
     if (!this.disposed && this.sshFailure && exitCode === 255) blockSshTarget(this.target, this.sshGeneration);
+    if (!this.disposed) log.info(`terminal exit id=${this.diagnosticId} kind=${this.target.kind} code=${exitCode} viewers=${this.clients.size} switching=${this.switching}`);
     this.sendControl({ type: 'exit', code: exitCode });
     this.closeWs(1000, 'pty exited');
     this.dispose();
@@ -123,7 +215,13 @@ export class TerminalSession {
     if (this.disposed) return;
     if (isBinary) {
       // Raw keystrokes → straight into the PTY.
-      this.ptyProc.write(rawInput(data));
+      if (this.blocked) return;
+      const bytes = rawInput(data);
+      const ack = () => {
+        if (ws.readyState === ws.OPEN && this.clients.has(ws)) ws.send(JSON.stringify({ type: 'inputAck', bytes: bytes.length }));
+      };
+      if (this.ptyProc.writeConfirmed) this.ptyProc.writeConfirmed(bytes, ack);
+      else { this.ptyProc.write(bytes); ack(); }
       return;
     }
     let msg: ClientControl;
@@ -133,7 +231,38 @@ export class TerminalSession {
       return; // ignore malformed control frames
     }
     if (!msg || typeof msg !== 'object' || Array.isArray(msg)) return;
-    if (msg.type === 'resize') {
+    if (msg.type === 'switch' && this.view && Number.isSafeInteger(msg.seq) && msg.seq > 0) {
+      this.blocked = true;
+      this.version++;
+      // Reply to every sequenced switch. An ignored frame would leave the
+      // viewer waiting forever and prevent even subsequent valid switches.
+      if (!isExistingSessionName(msg.session) || (msg.identity !== undefined &&
+          (typeof msg.identity !== 'string' || !/^\d+:\$\d+$/.test(msg.identity)))) {
+        this.sendControl({ type: 'switchFailed', seq: msg.seq, reason: 'invalid', message: 'Unsupported session or identity.' });
+        return;
+      }
+      this.wanted = msg;
+      void this.switchView();
+    } else if (msg.type === 'redraw' && this.token && !this.blocked && !this.pendingControl) {
+      const abort = this.pendingControl = new AbortController();
+      void controlClient(this.target, this.token, this.session, '', 'redraw', abort.signal)
+        .catch(() => log.warn('Cannot refresh tmux client'))
+        .finally(() => { if (this.pendingControl === abort) this.pendingControl = undefined; });
+    } else if (msg.type === 'parsed' && Number.isSafeInteger(msg.bytes) && msg.bytes > 0) {
+      const state = this.viewers.get(ws);
+      if (state) {
+        state.outstanding = Math.max(0, state.outstanding - msg.bytes);
+        if (state.skipped && !state.restoring && state.outstanding < HIGH_WATER) {
+          state.restoring = true;
+          this.screen.snapshot(screen => {
+            if (!this.clients.has(ws) || ws.readyState !== ws.OPEN) return;
+            if (!screen) { ws.close(1011, 'Terminal snapshot unavailable'); return; }
+            ws.send(JSON.stringify({ type: 'restore', ...screen }));
+            state.restoring = state.skipped = false;
+          });
+        }
+      }
+    } else if (msg.type === 'resize') {
       const cols = clampDim(msg.cols);
       const rows = clampDim(msg.rows);
       if (cols && rows) {
@@ -159,8 +288,13 @@ export class TerminalSession {
     if (this.disposed) return;
     for (const ws of this.clients.keys()) {
       if (ws.readyState !== ws.OPEN) { this.detach(ws); continue; }
-      if (ws.bufferedAmount + buf.length > 4 * HIGH_WATER) {
-        log.warn(`Slow terminal viewer detached from ${this.key}; PTY kept alive`);
+      const state = this.viewers.get(ws);
+      if (state) {
+        if (state.skipped || state.outstanding >= 2 * HIGH_WATER) { state.skipped = true; continue; }
+        state.outstanding += buf.length;
+      }
+      if (ws.bufferedAmount + buf.length > MAX_BACKLOG) {
+        log.warn(`Slow terminal viewer detached id=${this.diagnosticId}; PTY kept alive`);
         this.detach(ws);
         ws.terminate();
         continue;
@@ -177,6 +311,7 @@ export class TerminalSession {
   private tick(): void {
     for (const [ws, alive] of this.clients) {
       if (!alive) {
+        log.warn(`terminal viewer missed heartbeat id=${this.diagnosticId}`);
         this.detach(ws);
         ws.terminate();
         continue;
@@ -202,6 +337,9 @@ export class TerminalSession {
   dispose(): void {
     if (this.disposed) return;
     this.disposed = true;
+    this.pendingControl?.abort();
+    clearTimeout(this.firstDataTimer);
+    this.viewers.clear();
     this.screen.dispose();
 
     if (this.heartbeat) clearInterval(this.heartbeat);
@@ -247,9 +385,16 @@ export function track(s: TerminalSession): void {
 }
 
 export function existingTerminal(targetId: string, session: string): TerminalSession | undefined {
-  return [...registry].find(item => item.key === `${targetId}/${session}`);
+  return [...registry].find(item => !item.view && item.key === `${targetId}/${session}`);
 }
 
 export function disposeAll(): void {
   for (const s of [...registry]) s.dispose();
+}
+
+export function parkedTerminal(targetId: string, view: string, session: string): TerminalSession | undefined {
+  const pool = [...registry].filter(item => item.view && item.targetId === targetId && item.idle);
+  const match = pool.find(item => item.view === view) ?? pool.find(item => item.key === targetId + '/' + session) ?? pool[0];
+  if (match) match.view = view;
+  return match;
 }

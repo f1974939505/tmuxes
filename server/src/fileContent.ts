@@ -1,10 +1,11 @@
 import { promises as fs } from 'node:fs';
-import { createHash } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import type { Request, Response } from 'express';
 import type { Target } from './targets.js';
 import { commandArgv } from './tmux/builder.js';
 import { runTargetCommand } from './targetCommand.js';
 import { TmuxError } from './tmux/sessions.js';
+import { dirname, join } from 'node:path';
 import { readFilePreview } from './files.js';
 
 export const FILE_BLOCK = 512 * 1024;
@@ -28,10 +29,40 @@ export function byteRange(header: string | undefined, size: number): { start: nu
   return { start, end, partial: true };
 }
 
-async function remote(target: Target, script: string, args: string[]) {
-  const r = await runTargetCommand(target, opts => commandArgv(target, ['sh', '-c', script, 'tmuxes-file', ...args], opts), { timeoutMs: 15_000, memoryOnly: true });
-  if (r.code !== 0) throw new TmuxError(r.code === 255 ? 503 : r.code === 66 ? 404 : 502, 'Cannot read file; check the target connection and file permissions.');
+async function remote(target: Target, script: string, args: string[], encoded = false) {
+  const r = await runTargetCommand(target, opts => commandArgv(target, ['sh', '-c', script, 'tmuxes-file', ...args], opts), { timeoutMs: 15_000, memoryOnly: true, encoded, priority: encoded ? 'bulk' : 'normal' });
+  if (r.code !== 0) throw new TmuxError(r.code === 255 ? 503 : r.code === 66 ? 404 : r.code === 77 ? 403 : r.code === 75 ? 409 : 502, 'Cannot read file; check the target connection and file permissions.');
   return r.stdout;
+}
+
+const STAT = 'stat -c "%s|%y|%i|%d|%z" -- "$1" 2>/dev/null || stat -f "%z|%m|%i|%d|%c" "$1"';
+type Metadata = { size: number; identity: string };
+function fromIdentity(identity: string): Metadata {
+  const size = Number(identity.split('|')[0]);
+  if (![3, 5].includes(identity.split('|').length) || !Number.isSafeInteger(size) || size < 0)
+    throw new TmuxError(502, 'Invalid file metadata');
+  return { size, identity };
+}
+
+/** One management round-trip for scope validation and conditional metadata. */
+export async function scopedMetadata(target: Target, session: string, path: string) {
+  if (!path.startsWith('/')) throw new TmuxError(400, 'path must be absolute');
+  const result = await remote(target, [
+    'set -eu',
+    'cwd=$(tmux display-message -p -t "=$1:" "#{pane_current_path}") || exit 66',
+    'test -n "$cwd" || exit 66',
+    'root=$(realpath -- "$cwd") || exit 66',
+    'file=$(realpath -- "$2") || exit 66',
+    'case "$file" in "$root"/*) ;; *) [ "$root" = / ] || exit 77;; esac',
+    'test -f "$file" || exit 66',
+    'printf "%s" "$file" | base64 | tr -d "\\n"',
+    'printf "\\n"',
+    'set -- "$file"', STAT,
+  ].join('\n'), [session, path]);
+  const [file, identity] = result.trim().split('\n');
+  const resolved = Buffer.from(file, 'base64').toString();
+  if (!resolved.startsWith('/') || !identity) throw new TmuxError(502, 'Invalid file metadata');
+  return { path: resolved, meta: fromIdentity(identity) };
 }
 
 export async function fileIdentity(target: Target, path: string) {
@@ -47,11 +78,8 @@ export async function fileIdentity(target: Target, path: string) {
     if (!st.isFile()) throw new TmuxError(400, 'path is not a regular file');
     return { size: st.size, identity: `${st.dev}|${st.ino}|${st.size}|${st.mtimeMs}|${st.ctimeMs}` };
   }
-  const identity = (await remote(target,
-    'test -f "$1" || exit 66; stat -c "%s|%y|%i" -- "$1" 2>/dev/null || stat -f "%z|%m|%i" "$1"', [path])).trim();
-  const size = Number(identity.split('|')[0]);
-  if (identity.split('|').length !== 3 || !Number.isSafeInteger(size) || size < 0) throw new TmuxError(502, 'invalid file size');
-  return { size, identity };
+  const identity = (await remote(target, 'test -f "$1" || exit 66; ' + STAT, [path])).trim();
+  return fromIdentity(identity);
 }
 
 export function fileEtag(identity: string): string {
@@ -65,8 +93,8 @@ export async function requireFileVersion(target: Target, path: string, version: 
 }
 
 /** Conditional text reads and metadata-only checks share existing transport. */
-export async function serveFilePreview(target: Target, path: string, req: Request, res: Response): Promise<void> {
-  const meta = await fileIdentity(target, path);
+export async function serveFilePreview(target: Target, path: string, req: Request, res: Response, initial?: Metadata): Promise<void> {
+  const meta = initial ?? await fileIdentity(target, path);
   const etag = fileEtag(meta.identity);
   res.set({ 'Cache-Control': 'private, no-store', ETag: etag });
   if (req.headers['if-none-match'] === etag) { res.status(304).end(); return; }
@@ -85,7 +113,7 @@ export function readFileBlock(target: Target, path: string, start: number, count
   const current = reads.get(key);
   if (current) return current;
   const work = (async () => {
-    if ((await fileIdentity(target, path)).identity !== identity) throw new TmuxError(409, 'File changed; reopen the preview.');
+    if (target.kind === 'local' && (await fileIdentity(target, path)).identity !== identity) throw new TmuxError(409, 'File changed; reopen the preview.');
     let result: Buffer;
     if (target.kind === 'local') {
       const handle = await fs.open(path, 'r');
@@ -105,11 +133,11 @@ export function readFileBlock(target: Target, path: string, start: number, count
       const skip = Math.floor(start / 65536), offset = start % 65536;
       const blocks = Math.ceil((offset + count) / 65536);
       const encoded = await remote(target,
-        'dd if="$1" bs=65536 skip="$2" count="$3" 2>/dev/null | tail -c +"$4" | head -c "$5" | base64',
-        [path, String(skip), String(blocks), String(offset + 1), String(count)]);
+        'test "$(' + STAT + ')" = "$6" || exit 75; dd if="$1" bs=65536 skip="$2" count="$3" 2>/dev/null | tail -c +"$4" | head -c "$5" | base64; test "$(' + STAT + ')" = "$6" || exit 75',
+        [path, String(skip), String(blocks), String(offset + 1), String(count), identity], true);
       result = Buffer.from(encoded.replace(/\s/g, ''), 'base64');
     }
-    if (result.length !== count || (await fileIdentity(target, path)).identity !== identity) {
+    if (result.length !== count || (target.kind === 'local' && (await fileIdentity(target, path)).identity !== identity)) {
       throw new TmuxError(409, 'File changed; reopen the preview.');
     }
     return result;
@@ -119,10 +147,10 @@ export function readFileBlock(target: Target, path: string, start: number, count
   return work;
 }
 
-export async function serveFileContent(target: Target, path: string, req: Request, res: Response, download = false): Promise<void> {
+export async function serveFileContent(target: Target, path: string, req: Request, res: Response, download = false, initial?: Metadata): Promise<void> {
   const mime = download ? 'application/octet-stream' : mediaType(path);
   if (!mime) throw new TmuxError(415, 'Unsupported media preview.');
-  const meta = await fileIdentity(target, path);
+  const meta = initial ?? await fileIdentity(target, path);
   const cap = (mime === 'application/pdf' ? 256 : 32) * 1024 * 1024;
   if (!download && meta.size > cap) throw new TmuxError(413, `Preview limit: ${cap / 1024 / 1024} MiB.`);
   if (download) {
@@ -153,4 +181,63 @@ export async function serveFileContent(target: Target, path: string, req: Reques
     });
   }
   res.end();
+}
+
+const saves = new Map<string, Promise<string>>();
+
+/** Serialize saves per resolved file. Recheck the baseline after staging,
+ * immediately before renaming. Never truncate the original on transport loss. */
+export async function saveText(target: Target, path: string, content: string, version?: string): Promise<string> {
+  const key = JSON.stringify([target.kind, target.host ?? target.id, target.user, target.port, path]);
+  const work = (saves.get(key) ?? Promise.resolve()).catch(() => {}).then(async () => {
+    if (target.kind === 'local') {
+      const tmp = join(dirname(path), '.tmuxes-' + randomUUID());
+      const old = await fs.lstat(path).catch(error => { if (error.code !== 'ENOENT') throw error; });
+      if (old && (!old.isFile() || old.nlink !== 1 || old.uid !== process.getuid?.()))
+        throw new TmuxError(409, 'Atomic save requires a regular file you own with no other hard links.');
+      if (old) await fs.access(path, fs.constants.W_OK);
+      if (!old && version) throw new TmuxError(412, 'File removed externally.');
+      await requireFileVersion(target, path, version);
+      const handle = await fs.open(tmp, 'wx', 0o600);
+      try {
+        try {
+          await handle.writeFile(content, 'utf8');
+          if (old) {
+            if ((await handle.stat()).gid !== old.gid) await handle.chown(old.uid, old.gid);
+            await handle.chmod(old.mode & 0o777);
+          }
+          await handle.sync();
+        } finally { await handle.close(); }
+        await requireFileVersion(target, path, version);
+        await fs.rename(tmp, path);
+      } finally { await fs.unlink(tmp).catch(() => {}); }
+      return fileEtag((await fileIdentity(target, path)).identity);
+    }
+    const expected = version ? (await fileIdentity(target, path)).identity : '';
+    if (version && fileEtag(expected) !== version) throw new TmuxError(412, 'File changed externally.');
+    const script = [
+      'set -eu', 'umask 077', 'dir=$(dirname -- "$1")',
+      'temp=$(mktemp "$dir/.tmuxes-XXXXXXXX")',
+      'trap \'rm -f -- "$temp"\' EXIT',
+      'test ! -L "$1" || exit 77',
+      'if [ -e "$1" ]; then',
+      '  test -f "$1" && test -w "$1" || exit 77',
+      '  meta=$(stat -c "%u:%h" -- "$1" 2>/dev/null || stat -f "%u:%l" "$1")',
+      '  [ "$meta" = "$(id -u):1" ] || exit 77',
+      '  cp -p -- "$1" "$temp"',
+      'fi',
+      'cat > "$temp"',
+      '[ "$(wc -c < "$temp")" -eq "$3" ] || exit 74',
+      '[ -z "$2" ] || [ "$(' + STAT + ')" = "$2" ] || exit 75',
+      'mv -f -- "$temp" "$1"', STAT,
+    ].join('\n');
+    const result = await runTargetCommand(target, opts => commandArgv(target, ['sh', '-c', script,
+      'tmuxes-save', path, expected, String(Buffer.byteLength(content))], opts),
+      { input: content, timeoutMs: 15000, priority: 'interactive' });
+    if (result.code !== 0) throw new TmuxError(result.code === 75 ? 412 : result.code === 77 ? 403 : 502,
+      result.code === 77 ? 'Atomic save requires a writable, owned regular file without other hard links.' : 'Save failed. Check the file before retrying.');
+    return fileEtag(fromIdentity(result.stdout.trim()).identity);
+  });
+  saves.set(key, work);
+  try { return await work; } finally { if (saves.get(key) === work) saves.delete(key); }
 }

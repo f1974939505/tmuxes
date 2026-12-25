@@ -1,5 +1,5 @@
-import { useEffect, useState, type DragEvent, type ReactNode } from 'react';
-import type { SessionInfo, Selection } from '../types';
+import { useMemo, useEffect, useState, type DragEvent, type ReactNode } from 'react';
+import type { AttentionReason, SessionInfo, Selection } from '../types';
 import type { FoldersApi } from '../folders';
 import { useI18n } from '../i18n';
 import { SessionRow } from './SessionRow';
@@ -23,18 +23,30 @@ interface Props {
 export function SessionTree({ targetId, sessions, folders, selection, nowMs, select, onRename, onKill }: Props) {
   const { t } = useI18n();
   const attention = useAttention();
-  const parents = new Map(folders.folders.map(folder => [folder.id, folder.parentId]));
-  const alertsIn = (id: string) => summarizeAttention(sessions.flatMap(session => {
-    const reason = attention.reasonFor(targetId, session.name);
-    if (!reason) return [];
-    const visited = new Set<string>();
-    let parent = folders.folderOf(session.name);
-    while (parent && !visited.has(parent)) {
-      if (parent === id) return [reason];
-      visited.add(parent); parent = parents.get(parent) ?? null;
+  const { groups, rows, notices } = useMemo(() => {
+    const parents = new Map(folders.folders.map(f => [f.id, f.parentId]));
+    const groups = new Map<string | null, typeof folders.folders>();
+    const rows = new Map<string | null, SessionInfo[]>();
+    const notices = new Map<string, AttentionReason[]>();
+    for (const folder of folders.folders) {
+      if (!groups.has(folder.parentId)) groups.set(folder.parentId, []);
+      groups.get(folder.parentId)!.push(folder);
     }
-    return [];
-  }));
+    for (const session of sessions) {
+      let parent = folders.folderOf(session.name);
+      if (!rows.has(parent)) rows.set(parent, []);
+      rows.get(parent)!.push(session);
+      const reason = attention.reasonFor(targetId, session.name);
+      const seen = new Set<string>();
+      while (reason && parent && !seen.has(parent)) {
+        if (!notices.has(parent)) notices.set(parent, []);
+        notices.get(parent)!.push(reason);
+        seen.add(parent);
+        parent = parents.get(parent) ?? null;
+      }
+    }
+    return { groups, rows, notices };
+  }, [sessions, targetId, folders.folders, folders.folderOf, attention.reasonFor]);
   const [collapsed, setCollapsed] = useState<Set<string>>(new Set());
   const [renamingId, setRenamingId] = useState<string | null>(null);
   const [renameDraft, setRenameDraft] = useState('');
@@ -90,13 +102,13 @@ export function SessionTree({ targetId, sessions, folders, selection, nowMs, sel
   };
 
   function renderLevel(parentId: string | null, depth: number): ReactNode {
-    const subFolders = folders.folders.filter((f) => f.parentId === parentId);
-    const subSessions = sessions.filter((s) => folders.folderOf(s.name) === parentId);
+    const subFolders = groups.get(parentId) ?? [];
+    const subSessions = rows.get(parentId) ?? [];
     return (
       <>
         {subFolders.map((f) => {
           const isCollapsed = collapsed.has(f.id);
-          const alerts = isCollapsed ? alertsIn(f.id) : { count: 0, reason: undefined };
+          const alerts = isCollapsed ? summarizeAttention(notices.get(f.id) ?? []) : { count: 0, reason: undefined };
           return (
             <div
               key={f.id}
@@ -190,7 +202,7 @@ export function SessionTree({ targetId, sessions, folders, selection, nowMs, sel
             nowMs={nowMs}
             depth={depth}
             selected={selection?.targetId === targetId && selection.session === s.name}
-            onSelect={() => select({ targetId, session: s.name })}
+            onSelect={() => select({ targetId, session: s.name, identity: s.identity, protectedSession: s.protectedSession, canSwitch: s.canSwitch })}
             onRename={(next) => onRename(s.name, next)}
             onKill={() => onKill(s.name)}
             onDragStart={startDrag({ kind: 'session', name: s.name })}

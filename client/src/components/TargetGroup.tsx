@@ -39,6 +39,7 @@ export function TargetGroup({ target, selection, nowMs, select }: Props) {
 
   const folders = useFolders(target.id, expanded && (target.kind !== 'ssh' || sshReady), target.kind === 'ssh');
   const attention = useAttention();
+  const { fire, clearAlert } = attention;
   const { t } = useI18n();
   const alerts = summarizeAttention((sessions ?? []).flatMap(session => {
     const reason = attention.reasonFor(target.id, session.name);
@@ -79,12 +80,12 @@ export function TargetGroup({ target, selection, nowMs, select }: Props) {
 
         if (['running', 'background', 'settling', 'unknown'].includes(s.agentState ?? '') || !s.attentionReason) {
           decisionCandidates.current.delete(s.name);
-          attention.clearAlert(target.id, s.name);
+          clearAlert(target.id, s.name);
         } else if (s.agentState === 'waiting' && s.attentionReason === 'decision' && key) {
           const candidate = decisionCandidates.current.get(s.name);
           if (candidate?.key === key) {
             if (seen && !candidate.notified) {
-              attention.fire(target.id, s.name, 'decision');
+              fire(target.id, s.name, 'decision');
               decisionCandidates.current.set(s.name, { key, notified: true });
             }
           } else {
@@ -97,7 +98,7 @@ export function TargetGroup({ target, selection, nowMs, select }: Props) {
           isAttentionReason(s.attentionReason)
         ) {
           decisionCandidates.current.delete(s.name);
-          attention.fire(target.id, s.name, s.attentionReason);
+          fire(target.id, s.name, s.attentionReason);
         } else {
           decisionCandidates.current.delete(s.name);
         }
@@ -107,11 +108,11 @@ export function TargetGroup({ target, selection, nowMs, select }: Props) {
         if (!present.has(name)) {
           lastAgentEvent.current.delete(name);
           decisionCandidates.current.delete(name);
-          attention.clearAlert(target.id, name);
+          clearAlert(target.id, name);
         }
       }
     },
-    [attention, target.id],
+    [fire, clearAlert, target.id],
   );
 
   const refresh = useCallback(async () => {
@@ -138,6 +139,7 @@ export function TargetGroup({ target, selection, nowMs, select }: Props) {
       detectAttention(sessions);
       setError(null);
       if (wasPaused) notifyTargetConnected(target.id);
+      return sessions;
     } catch (e) {
       setSshReady(false);
       setError(e instanceof ApiError ? e.message : t.failedListSessions);
@@ -146,6 +148,7 @@ export function TargetGroup({ target, selection, nowMs, select }: Props) {
       setLoading(false);
       inFlight.current = false;
     }
+    return undefined;
   }, [target.id, target.kind, detectAttention, t.failedListSessions, t.sshRecovering, t.sshOffline]);
 
   const manualReconnect = useCallback(async () => {
@@ -191,8 +194,9 @@ export function TargetGroup({ target, selection, nowMs, select }: Props) {
       setNewName('');
       setNewCommand('');
       setShowForm(false);
-      await refresh();
-      select({ targetId: target.id, session: created });
+      const next = await refresh();
+      const current = next?.find(s => s.name === created);
+      select({ targetId: target.id, session: created, canSwitch: current?.canSwitch, identity: current?.identity });
     } catch (e) {
       setFormError(e instanceof ApiError ? e.message : t.failedCreateSession);
     } finally {
@@ -205,7 +209,7 @@ export function TargetGroup({ target, selection, nowMs, select }: Props) {
       await api.renameSession(target.id, oldName, next);
       await refresh();
       if (selection?.targetId === target.id && selection.session === oldName) {
-        select({ targetId: target.id, session: next });
+        select({ ...selection, session: next });
       }
     } catch (e) {
       setError(e instanceof ApiError ? e.message : t.renameFailed);
@@ -271,7 +275,7 @@ export function TargetGroup({ target, selection, nowMs, select }: Props) {
             <button onClick={() => setShowForm((v) => !v)}>{t.newSession}</button>
           </div>
           {target.kind !== 'winlocal' && <NativeObserverPanel targetId={target.id}
-            observers={observers} refresh={refresh} />}
+            observers={observers} refresh={async () => { await refresh(); }} />}
 
           {showForm && (
             <div className="create-form" onClick={(e) => e.stopPropagation()}>

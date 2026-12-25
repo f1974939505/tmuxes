@@ -11,7 +11,7 @@ export const config = {
     /** Interactive attach is allowed a little longer. */
     connectTimeoutTty: 10,
     /** Keep the OpenSSH control master alive for long-lived SSH reuse. */
-    controlPersist: 'yes',
+    controlPersist: '5m',
   },
 
   /**

@@ -16,6 +16,7 @@ export const SESSION_FORMAT = [
   '#{session_created}',
   '#{session_activity}', // epoch from tmux; kept for display/debug
   `#{${AGENT_OPTION}}`, // agent hook state: "<kind>:<state>:<reason>:<event>:<nonce>"
+  'v2:#{pid}:#{session_id}:#{destroy-unattached}',
   '#{session_name}', // free-form → must be last
 ].join(SEP);
 
@@ -27,6 +28,9 @@ export const WINDOW_FORMAT = [
 ].join(SEP);
 
 export interface SessionInfo {
+  canSwitch?: boolean;
+  identity?: string;
+  protectedSession?: boolean;
   name: string;
   windows: number;
   attached: boolean;
@@ -59,6 +63,7 @@ export function parseSessions(stdout: string): SessionInfo[] {
     .filter((l) => l.length > 0)
     .map((line) => {
       const parts = line.split(SEP);
+      const tagged = /^v2:(\d+:\$\d+):([^|]*)$/.exec(parts[5]);
       const agent = parseAgentValue(parts[4] || '');
       return {
         windows: Number(parts[0]) || 0,
@@ -66,7 +71,8 @@ export function parseSessions(stdout: string): SessionInfo[] {
         created: Number(parts[2]) || 0,
         lastActivity: Number(parts[3]) || 0,
         ...agent,
-        name: parts.slice(5).join(SEP), // name may legitimately contain "|"
+        ...(tagged ? { identity: tagged[1], protectedSession: tagged[2] !== 'off' } : {}),
+        name: parts.slice(tagged ? 6 : 5).join(SEP), // name may legitimately contain "|"
       };
     })
     .filter((s) => s.name);

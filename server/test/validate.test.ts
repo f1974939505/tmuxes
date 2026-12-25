@@ -1,6 +1,7 @@
 import { describe, it, expect } from 'vitest';
 import {
   isValidSessionName,
+  isExistingSessionName,
   isValidHost,
   isValidUser,
   isValidPort,
@@ -9,6 +10,15 @@ import {
 } from '../src/validate.js';
 
 describe('isValidSessionName', () => {
+  it('accepts existing Unicode and spaced names without broadening new names or target syntax', () => {
+    for (const name of ['project notes', '计算任务 (2)', 'C++', '界'.repeat(128)]) {
+      expect(isExistingSessionName(name)).toBe(true);
+      expect(isValidSessionName(name)).toBe(false);
+    }
+    for (const name of [' workspace', 'end ', 'a.b', ':1', '=name', '$1', 'x;y', 'a/b', 'a\nb', 'x'.repeat(129), null])
+      expect(isExistingSessionName(name)).toBe(false);
+  });
+
   it('accepts plain names', () => {
     expect(isValidSessionName('work')).toBe(true);
     expect(isValidSessionName('my-session_2')).toBe(true);

@@ -1,6 +1,6 @@
 import { Router, type Request, type Response, type NextFunction } from 'express';
 import { getTarget, isValidTargetId, refreshTargets, type Target } from '../targets.js';
-import { isValidSessionName } from '../validate.js';
+import { isExistingSessionName, isValidSessionName } from '../validate.js';
 import {
   TmuxError,
   listSessionSnapshot,
@@ -18,7 +18,6 @@ import {
   listDirectory,
   listSessionDirectory,
   resolveScopedPath,
-  writeFile,
 } from '../files.js';
 import {
   checkoutSessionGit,
@@ -37,7 +36,7 @@ import { installNativeObserver } from '../agentHooks.js';
 import { commandArgv } from '../tmux/builder.js';
 import { runTargetCommand } from '../targetCommand.js';
 import { connectSshTarget, sshTargetStatus } from '../sshManagement.js';
-import { requireFileVersion, serveFileContent, serveFilePreview } from '../fileContent.js';
+import { saveText, scopedMetadata, serveFileContent, serveFilePreview } from '../fileContent.js';
 import { readAgentMessages } from '../agentMessages.js';
 
 /** Cap on a saved file's size (matches the editor's text-only use). */
@@ -62,7 +61,7 @@ function requireTarget(req: Request): Target {
 }
 
 function requireSessionName(raw: unknown): string {
-  if (!isValidSessionName(raw)) throw new TmuxError(400, 'invalid session name');
+  if (!isExistingSessionName(raw)) throw new TmuxError(400, 'invalid session name');
   return raw;
 }
 
@@ -91,6 +90,12 @@ async function requireSessionScopedPath(
   const rawPath = requirePath(path);
   const cwd = await getSessionCwd(target, name);
   return resolveScopedPath(target, cwd, rawPath, opts);
+}
+
+async function previewSource(target: Target, req: Request) {
+  const { session, path } = req.query;
+  if (target.kind !== 'local') return scopedMetadata(target, requireSessionName(session), requirePath(path));
+  return { path: await requireSessionScopedPath(target, session, path), meta: undefined };
 }
 
 export const apiRouter = Router();
@@ -292,17 +297,17 @@ apiRouter.get(
   wrap(async (req, res) => {
     const target = requireTarget(req);
     rejectIfWinlocal(target);
-    const path = await requireSessionScopedPath(target, req.query.session, req.query.path);
-    await serveFilePreview(target, path, req, res);
+    const { path, meta } = await previewSource(target, req);
+    await serveFilePreview(target, path, req, res, meta);
   }),
 );
 
 apiRouter.get('/targets/:id/file/content', wrap(async (req, res) => {
   const target = requireTarget(req);
   rejectIfWinlocal(target);
-  const path = await requireSessionScopedPath(target, req.query.session, req.query.path);
+  const { path, meta } = await previewSource(target, req);
   if (req.query.download !== undefined && req.query.download !== '1') throw new TmuxError(400, 'invalid download option');
-  await serveFileContent(target, path, req, res, req.query.download === '1');
+  await serveFileContent(target, path, req, res, req.query.download === '1', meta);
 }));
 
 apiRouter.get('/targets/:id/sessions/:name/messages', wrap(async (req, res) => {
@@ -328,11 +333,17 @@ apiRouter.put(
     if (Buffer.byteLength(body.content, 'utf8') > MAX_WRITE_BYTES) {
       throw new TmuxError(413, 'file too large to save');
     }
-    await requireFileVersion(target, path, req.headers['if-match']);
-    await writeFile(target, path, body.content);
-    res.json({ ok: true });
+    const version = await saveText(target, path, body.content, req.headers['if-match']);
+    res.set('ETag', version).json({ ok: true, version });
   }),
 );
+
+function gitBaseline(req: Request) {
+  const expected = req.body?.expected;
+  if (!expected || typeof expected.root !== 'string' || (expected.branch !== undefined && typeof expected.branch !== 'string'))
+    throw new TmuxError(409, 'Refresh the repository before applying changes.');
+  return { root: expected.root, branch: expected.branch };
+}
 
 // --- Git panel (current pane cwd + repository status/actions) ---
 
@@ -352,7 +363,7 @@ apiRouter.post(
     const target = requireTarget(req);
     rejectIfWinlocal(target, 'Git');
     const name = requireSessionName(req.params.name);
-    res.json(await fetchSessionGit(target, name));
+    res.json(await fetchSessionGit(target, name, gitBaseline(req)));
   }),
 );
 
@@ -362,7 +373,7 @@ apiRouter.post(
     const target = requireTarget(req);
     rejectIfWinlocal(target, 'Git');
     const name = requireSessionName(req.params.name);
-    res.json(await pullSessionGit(target, name));
+    res.json(await pullSessionGit(target, name, gitBaseline(req)));
   }),
 );
 
@@ -372,7 +383,7 @@ apiRouter.post(
     const target = requireTarget(req);
     rejectIfWinlocal(target, 'Git');
     const name = requireSessionName(req.params.name);
-    res.json(await pushSessionGit(target, name));
+    res.json(await pushSessionGit(target, name, gitBaseline(req)));
   }),
 );
 
@@ -382,7 +393,7 @@ apiRouter.post(
     const target = requireTarget(req);
     rejectIfWinlocal(target, 'Git');
     const name = requireSessionName(req.params.name);
-    res.json(await syncSessionGit(target, name));
+    res.json(await syncSessionGit(target, name, gitBaseline(req)));
   }),
 );
 
@@ -394,7 +405,7 @@ apiRouter.post(
     const name = requireSessionName(req.params.name);
     const branch = (req.body ?? {}).branch;
     if (typeof branch !== 'string') throw new TmuxError(400, 'branch must be a string');
-    res.json(await checkoutSessionGit(target, name, branch));
+    res.json(await checkoutSessionGit(target, name, branch, gitBaseline(req)));
   }),
 );
 
@@ -428,7 +439,7 @@ apiRouter.post(
     rejectIfWinlocal(target, 'Git');
     const name = requireSessionName(req.params.name);
     const message = (req.body ?? {}).message;
-    res.json(await commitSessionGit(target, name, message));
+    res.json(await commitSessionGit(target, name, message, gitBaseline(req)));
   }),
 );
 

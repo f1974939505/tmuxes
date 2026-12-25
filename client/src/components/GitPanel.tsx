@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useRef, useCallback, useEffect, useState } from 'react';
 import { api, ApiError } from '../api';
 import type {
   GitBranch,
@@ -68,6 +68,8 @@ export function GitPanel({ selection, enabled, onOpenText }: Props) {
   const [message, setMessage] = useState<string | null>(null);
   const [commitMessage, setCommitMessage] = useState('');
 
+  const mounted = useRef(false);
+  useEffect(() => { mounted.current = true; return () => { mounted.current = false; }; }, []);
   const targetId = selection?.targetId;
   const session = selection?.session;
 
@@ -124,7 +126,7 @@ export function GitPanel({ selection, enabled, onOpenText }: Props) {
     setError(null);
     setMessage(null);
     try {
-      const result = await api.gitCheckout(targetId, session, branch);
+      const result = await api.gitCheckout(targetId, session, branch, state!);
       setState(result.state);
       setMessage(operationText(result, t.gitPushSkipped, t.gitOperationDone));
     } catch (e) {
@@ -143,7 +145,7 @@ export function GitPanel({ selection, enabled, onOpenText }: Props) {
     setError(null);
     setMessage(null);
     try {
-      const result = await api.gitCommit(targetId, session, msg);
+      const result = await api.gitCommit(targetId, session, msg, state!);
       setState(result.state);
       setCommitMessage('');
       setMessage(operationText(result, t.gitPushSkipped, t.gitOperationDone));
@@ -154,14 +156,15 @@ export function GitPanel({ selection, enabled, onOpenText }: Props) {
     }
   };
 
-  const showDiff = async (change: GitFileChange) => {
+  const showDiff = async (change: GitFileChange, staged: boolean) => {
     if (!targetId || !session) return;
     setBusy('diff');
     setError(null);
     setMessage(null);
-    const staged = change.staged && !change.unstaged;
+
     try {
       const result = await api.getGitDiff(targetId, session, change.path, staged);
+      if (!mounted.current) return;
       onOpenText({
         title: `${change.path} · ${staged ? t.gitStaged : t.gitUnstaged}`,
         subtitle: t.gitShowDiff,
@@ -182,6 +185,7 @@ export function GitPanel({ selection, enabled, onOpenText }: Props) {
     setMessage(null);
     try {
       const result = await api.getGitCommit(targetId, session, commit.hash);
+      if (!mounted.current) return;
       onOpenText({
         title: `${commit.shortHash} · ${commit.subject}`,
         subtitle: commit.hash,
@@ -261,16 +265,16 @@ export function GitPanel({ selection, enabled, onOpenText }: Props) {
           </div>
 
           <div className="git-actions">
-            <button disabled={!canAct} onClick={() => void run('fetch', () => api.gitFetch(targetId!, session!))}>
+            <button disabled={!canAct} onClick={() => void run('fetch', () => api.gitFetch(targetId!, session!, state!))}>
               {t.gitFetch}
             </button>
-            <button disabled={!canAct} onClick={() => void run('pull', () => api.gitPull(targetId!, session!), t.gitConfirmPull)}>
+            <button disabled={!canAct} onClick={() => void run('pull', () => api.gitPull(targetId!, session!, state!), t.gitConfirmPull)}>
               {t.gitPull}
             </button>
-            <button disabled={!canAct} onClick={() => void run('push', () => api.gitPush(targetId!, session!), t.gitConfirmPush)}>
+            <button disabled={!canAct} onClick={() => void run('push', () => api.gitPush(targetId!, session!, state!), t.gitConfirmPush)}>
               {t.gitPush}
             </button>
-            <button className="primary" disabled={!canAct} onClick={() => void run('sync', () => api.gitSync(targetId!, session!), t.gitConfirmSync)}>
+            <button className="primary" disabled={!canAct} onClick={() => void run('sync', () => api.gitSync(targetId!, session!, state!), t.gitConfirmSync)}>
               {t.gitSync}
             </button>
           </div>
@@ -319,18 +323,19 @@ export function GitPanel({ selection, enabled, onOpenText }: Props) {
                 </button>
               </div>
               <div className="git-list">
-                {state.files.map((change) => (
+                {state.files.flatMap(change => (change.staged && change.unstaged && !change.conflicted
+                  ? [true, false] : [change.staged && !change.unstaged]).map(staged => (
                   <button
-                    key={`${change.index}${change.worktree}:${change.path}`}
+                    key={`${staged}${change.index}${change.worktree}:${change.path}`}
                     className={`git-row ${change.conflicted ? 'conflict' : ''}`}
                     title={`${t.gitShowDiff}: ${change.path}`}
-                    onClick={() => void showDiff(change)}
+                    onClick={() => void showDiff(change, staged)}
                   >
                     <span className="git-code">{changeCode(change)}</span>
                     <span className="git-path">{change.path}</span>
-                    <span className="git-chip">{changeLabel(change, t)}</span>
+                    <span className="git-chip">{change.staged && change.unstaged && !change.conflicted ? (staged ? t.gitStaged : t.gitUnstaged) : changeLabel(change, t)}</span>
                   </button>
-                ))}
+                )))}
                 {state.files.length === 0 && <div className="explorer-empty">{t.gitNoChanges}</div>}
               </div>
             </div>

@@ -8,9 +8,9 @@ beforeEach(() => run.mockReset());
 it('types plain codex from the toolbar and preserves an explicit --no-daemon command', async () => {
   run.mockResolvedValue(ok);
   await launchAgentInSession(target, 'work', 'codex');
-  expect(run.mock.calls[1][1]({}).args).toEqual(['send-keys', '-t', 'work', '-l', 'codex']);
+  expect(run.mock.calls[1][1]({}).args).toEqual(['send-keys', '-t', '=work:', '-l', 'codex']);
   await createSession(target, { name: 'legacy', command: 'codex --no-daemon' });
-  expect(run.mock.calls.at(-2)![1]({}).args).toEqual(['send-keys', '-t', 'legacy', '-l', 'codex --no-daemon']);
+  expect(run.mock.calls.at(-2)![1]({}).args).toEqual(['send-keys', '-t', '=legacy:', '-l', 'codex --no-daemon']);
 });
 it('failed initial command is reported and Enter is not sent after failed typing', async () => {
   run.mockResolvedValueOnce(ok).mockResolvedValueOnce({ ...ok, code: 1, stderr: 'pane disappeared' });

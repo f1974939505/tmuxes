@@ -1,6 +1,7 @@
 import { useState } from 'react';
 import type { SessionInfo } from '../types';
 import { ago, isValidSessionName } from '../util';
+import { isExistingSessionName } from '../../../server/src/validate';
 import { useAttention } from '../attention';
 import { isSessionActive } from '../activity';
 import { agentStatusLabel, attentionText, attentionTitle, useI18n } from '../i18n';
@@ -44,6 +45,7 @@ export function SessionRow({
   };
 
   const status = agentStatusLabel(session, t);
+  const supported = isExistingSessionName(session.name);
 
   if (renaming) {
     return (
@@ -70,8 +72,9 @@ export function SessionRow({
       style={{ paddingLeft: 8 + depth * 14 }}
       draggable={!!onDragStart}
       onDragStart={onDragStart}
-      onClick={onSelect}
-      title={`${session.name} - ${status} - ${session.windows} ${t.windowsShort}`}
+      aria-disabled={!supported}
+      onClick={supported ? onSelect : undefined}
+      title={supported ? `${session.name} - ${status} - ${session.windows} ${t.windowsShort}` : t.unsupportedSessionName}
     >
       <span className={`dot ${session.agentState === 'unknown' || !session.agentKind ? 'unknown' : active ? 'active' : 'inactive'}`} title={status} />
       <span className="name">{session.name}</span>
@@ -88,7 +91,8 @@ export function SessionRow({
       <span className="meta">
         {session.windows} {t.windowsShort}{session.created ? ` · ${ago(session.created, nowMs, language)}` : ''}
       </span>
-      <span className="row-actions">
+      {!supported && <span className="badge err" aria-label={t.unsupportedSessionName}>!</span>}
+      {supported && <span className="row-actions">
         <button
           onClick={(e) => {
             e.stopPropagation();
@@ -109,7 +113,7 @@ export function SessionRow({
         >
           ✕
         </button>
-      </span>
+      </span>}
     </div>
   );
 }

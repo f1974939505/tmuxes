@@ -11,11 +11,12 @@ export class TerminalScreen {
   private serializer = new serialize.SerializeAddon();
   private disposed = false;
   private pendingBytes = 0;
+  private paused = false;
   private waiting = new Set<() => void>();
   private pendingResize?: { cols: number; rows: number; applied: () => void };
   private resizing = false;
 
-  constructor(cols: number, rows: number) {
+  constructor(cols: number, rows: number, private readonly flow?: (paused: boolean) => void) {
     this.term = new headless.Terminal({ cols, rows, scrollback: 1000, allowProposedApi: true });
     this.term.loadAddon(this.serializer as unknown as ITerminalAddon);
     this.term.loadAddon(new unicode11.Unicode11Addon() as unknown as ITerminalAddon);
@@ -28,9 +29,18 @@ export class TerminalScreen {
     const bytes = Buffer.byteLength(data);
     if (this.pendingBytes + bytes > 4 * 1024 * 1024) return false;
     this.pendingBytes += bytes;
+    // Only throttle a saturated server parser, never a slow viewer.
+    if (!this.paused && this.flow && this.pendingBytes >= 1024 * 1024) {
+      this.paused = true;
+      this.flow(true);
+    }
     this.term.write(data, () => {
       this.pendingBytes -= bytes;
       if (this.disposed) return;
+      if (this.paused && this.pendingBytes < 256 * 1024) {
+        this.paused = false;
+        this.flow?.(false);
+      }
       forward();
       for (const check of [...this.waiting]) check();
     });
@@ -94,11 +104,15 @@ export class TerminalScreen {
       if (core._inputHandler._parser.currentState !== 0) return;
       const buffer = this.term.buffer.active;
       const margins = core._bufferService.buffer;
-      let data = '\x1bc' + this.serializer.serialize();
+      // SerializeAddon ends the normal buffer with the active SGR. Reset it
+      // before DECSET 1049 fills the alternative buffer with that background.
+      let data = '\x1bc' + this.serializer.serialize().replace('\x1b[?1049h', '\x1b[0m\x1b[?1049h');
       data += `\x1b[?1006${core.coreMouseService.activeEncoding === 'SGR' ? 'h' : 'l'}`;
       data += `\x1b[?25${core.coreService.isCursorHidden ? 'l' : 'h'}`;
       if (margins.scrollTop !== 0 || margins.scrollBottom !== this.term.rows - 1) {
         data += `\x1b[${margins.scrollTop + 1};${margins.scrollBottom + 1}r`;
+      }
+      if (this.term.modes.originMode || margins.scrollTop !== 0 || margins.scrollBottom !== this.term.rows - 1) {
         const row = buffer.cursorY - (this.term.modes.originMode ? margins.scrollTop : 0) + 1;
         data += `\x1b[${row};${buffer.cursorX + 1}H`;
       }

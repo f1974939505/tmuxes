@@ -35,7 +35,7 @@ def panes():
 
 
 def active_pane(session):
-    parts = native.command(["tmux", "display-message", "-p", "-t", session, PANE_FIELDS]).split("|", 4)
+    parts = native.command(["tmux", "display-message", "-p", "-t", "=" + session + ":", PANE_FIELDS]).split("|", 4)
     if len(parts) < 3 or parts[2] != session:
         raise ValueError("Session changed")
     return parts[0], parts[1], owner(*parts[3:]) if len(parts) == 5 else None
@@ -271,8 +271,13 @@ def observations(locations, submissions, deadline):
     except ValueError:
         previous = {}
     clients, results = {}, {}
+    # Rotate work, but never change the order returned to the sidebar.
+    order = list(candidates)
+    offset = int(time.monotonic() / 4.9) % max(1, len(order))
+    order = order[offset:] + order[:offset]
     with contextlib.ExitStack() as stack:
-        for key, pane in candidates.items():
+        for key in order:
+            pane = candidates[key]
             scope = pane["owner"]["scope"]
             try:
                 if scope not in clients:
@@ -285,12 +290,24 @@ def observations(locations, submissions, deadline):
                     results[key] = observe(client, ids, key, pane, previous, submissions, deadline)
             except ERRORS:
                 continue
-    current = panes() if results else {}
+    current = panes() if candidates else {}
     kept, records = {}, []
-    for key, (data, row) in results.items():
-        if current.get(key) == candidates[key]:
+    by_owner = {data.get("view"): (marker, data) for marker, data in previous.items() if isinstance(data, dict)}
+    for key, pane in candidates.items():
+        if current.get(key) != pane:
+            continue
+        view = native.key_for("view", key, pane["owner"])
+        if key in results:
+            data, row = results[key]
+            data["view"] = view
             kept[row["key"]] = data
             records.append(row)
+        elif view in by_owner:
+            # A budget/transport failure cannot certify a green light. Keep
+            # the private scan cursor for this exact process, never its result.
+            marker, data = by_owner[view]
+            data.pop("verified", None)
+            kept[marker] = data
     with native.locked():
         if (cache.read_bytes() if cache.exists() else None) != before:
             return []  # a concurrent snapshot superseded this result

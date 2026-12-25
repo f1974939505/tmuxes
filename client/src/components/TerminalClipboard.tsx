@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState, type ReactNode } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useRef, useState, type ReactNode } from 'react';
 import type { Terminal } from '@xterm/xterm';
 import { useI18n } from '../i18n';
 import { useSettings } from '../settings';
@@ -15,9 +15,11 @@ interface Props {
   onRead: () => void;
   onRender: (text: string) => void;
   connected: boolean;
+  sessionKey: string;
+  onRedraw?: () => void;
 }
 
-export function TerminalClipboard({ terminal, actions, overlay, children, fontSize, onRead, onRender, connected }: Props) {
+export function TerminalClipboard({ sessionKey, onRedraw, terminal, actions, overlay, children, fontSize, onRead, onRender, connected }: Props) {
   const { t } = useI18n();
   const { settings, setSetting } = useSettings();
   const [snapshot, setSnapshot] = useState<string | null>(null);
@@ -35,24 +37,32 @@ export function TerminalClipboard({ terminal, actions, overlay, children, fontSi
   const [menu, setMenu] = useState<{ x: number; y: number; text: string } | null>(null);
   const [pasteOpen, setPasteOpen] = useState(false), [pasteText, setPasteText] = useState('');
   const pasteRef = useRef<HTMLTextAreaElement>(null);
+  // The same xterm may represent A, then B, then A again while the browser
+  // is waiting for clipboard access. Invalidate even a round trip to A.
   const live = useRef({ terminal, connected });
-  live.current = { terminal, connected };
+  useLayoutEffect(() => {
+    live.current = { terminal, connected };
+    setPasteOpen(false);
+    setPasteText('');
+    return () => { live.current = { terminal: null, connected: false }; };
+  }, [sessionKey, terminal, connected]);
   const closeMenu = useCallback((focus = true) => {
     setMenu(null);
     if (focus) (textRef.current ?? live.current.terminal?.textarea)?.focus({ preventScroll: true });
   }, []);
   const paste = async () => {
-    const target = terminal;
-    if (!target || !connected) return;
+    const request = live.current;
+    const target = request.terminal;
+    if (!target || !request.connected) return;
     // Keep the read in this user gesture. Never append Enter; xterm preserves
     // the application's bracketed-paste mode and newline normalization.
     try {
       if (!navigator.clipboard?.readText) throw new Error('Clipboard unavailable');
       const text = await navigator.clipboard.readText();
-      if (!mounted.current || live.current.terminal !== target || !live.current.connected) return;
+      if (live.current !== request) return;
       target.paste(text); target.focus();
     } catch {
-      if (mounted.current && live.current.terminal === target) { setPasteText(''); setPasteOpen(true); }
+      if (live.current === request) { setPasteText(''); setPasteOpen(true); }
     }
   };
   useEffect(() => { if (pasteOpen) pasteRef.current?.focus(); }, [pasteOpen]);
@@ -136,7 +146,7 @@ export function TerminalClipboard({ terminal, actions, overlay, children, fontSi
       document.removeEventListener('mousedown', down, true);
       document.removeEventListener('mouseup', up);
     };
-  }, [terminal, copy]);
+  }, [terminal, copy, sessionKey]);
 
   useEffect(() => {
     if (!selecting) {
@@ -218,7 +228,7 @@ export function TerminalClipboard({ terminal, actions, overlay, children, fontSi
         { label: t.reading, run: onRead },
         { label: t.scrollToTop, run: () => { if (textRef.current) textRef.current.scrollTop = 0; else terminal?.scrollToTop(); } },
         { label: t.scrollToBottom, run: () => { if (textRef.current) textRef.current.scrollTop = textRef.current.scrollHeight; else terminal?.scrollToBottom(); } },
-        { label: t.redrawTerminal, disabled: !terminal || !connected || selecting, run: () => terminal?.input('\x0c', true) },
+        { label: t.redrawTerminal, disabled: !terminal || !connected || selecting, run: onRedraw ?? (() => terminal?.input('\x0c', true)) },
         { label: t.rightClickToTerminal, checked: settings.rightClickToTerminal,
           run: () => setSetting('rightClickToTerminal', !settings.rightClickToTerminal) },
       ]} />}

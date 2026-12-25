@@ -182,6 +182,8 @@ Markdown and Agent reading support tables, code blocks, `$...$`, `$$...$$`, `\(.
 
 </details>
 
+Saving needs write access to the containing directory. Use the target's editor for files owned by others or with multiple hard links. Recently opened previews stay warm. Older image and PDF tabs can reload on demand, and drafts stay in memory.
+
 ### 🔀 Git panel
 
 Choose **Git** in the lower sidebar to see working tree changes, commit history and incoming commits. Click a file for a side-by-side diff or a commit for the full patch. The panel refreshes on demand and uses the target's existing Git credentials.
@@ -200,7 +202,13 @@ Choose **Git** in the lower sidebar to see working tree changes, commit history 
 | Scroll further back | Press `Ctrl+b`, release, then press `[` for tmux copy mode. Use the arrow or page keys to scroll and `q` to exit. |
 | Paste | Use the toolbar or context menu. Existing line breaks are preserved. tmuxes sends no extra Enter. |
 
-In **Settings**, adjust the font sizes for the sidebar, terminal and viewer, or change automatic copying and right-click behavior. Drag the divider to resize the session list and file area. Multiple browser tabs can share a session. The most recently focused terminal controls its dimensions.
+In **Settings**, adjust the font sizes for the sidebar, terminal and viewer, or change automatic copying and right-click behavior. Drag the divider to resize the session list and file area.
+
+**Switching sessions.** On Linux and WSL with readable process metadata, one browser view reuses one tmux client per target. tmux draws the new session. Separate browser views can operate independently. If you switch inside tmux, the sidebar follows at the next target refresh. Use **Redraw screen** to refresh the current client without sending a keystroke.
+
+Existing tmux session names can include Chinese characters, spaces, parentheses and plus signs. A **!** marks unsupported names. Rename those sessions in tmux and refresh the list. Switching sessions cancels a toolbar or context-menu paste if clipboard access is still pending.
+
+Sessions that would be destroyed on detach and unsupported platforms use separate attachments. If the client cannot be verified, use **Reconnect** to open a dedicated terminal for the current session. The next eligible session resumes client reuse. To use dedicated attachments throughout, set `TMUXES_TERMINAL_MODE=session` before starting tmuxes. There is no automatic terminal login retry.
 
 ## 🌐 SSH connections
 
@@ -280,12 +288,14 @@ If `node-gyp` picks up the wrong Python on Linux or WSL, use `PYTHON=/usr/bin/py
 
 ## 📋 Changelog
 
-### 0.1.32 (2026-12-12)
+### 0.2.0 (2026-12-13)
 
-- The toolbar runs `codex`. Update each target's integration to follow the current conversation across `/new`, `/resume` and `/fork`.
-- Codex reading uses native message pagination. Completion checks cover background terminals, descendants and goals. You can still type `codex --no-daemon` manually.
+- Switching sessions on supported Linux and WSL targets reuses the current terminal. Fast switches keep input tied to the confirmed session. Added native redraw, paced paste and more reliable screen restoration.
+- Fixed delayed pastes reaching a different session, switches stalling on unsupported names and dedicated mode persisting across sessions.
+- File saves use a temporary file and version checks. Git separates staged and unstaged changes and checks the displayed repository before applying actions.
+- Long PDFs render only the nearby pages. Agent reading recognizes Claude Code forks with long parent histories. Update the target integration once to use the new collector.
 
-[View 0.1.31 and earlier releases](https://github.com/f1974939505/tmuxes/blob/main/CHANGELOG.en.md)
+[View 0.1.32 and earlier releases](https://github.com/f1974939505/tmuxes/blob/main/CHANGELOG.en.md)
 
 <div align="center">
 <sub>Built with React, TypeScript, node-pty &amp; xterm.js — plus a lot of tmux. Happy babysitting. 🤖</sub>

@@ -272,7 +272,8 @@ def report(kind, payload):
     key = key_for(kind, sid, scope + owner_scope + (":" + claim["binding"]["token"] if claim else ""))
     path = STORE / (key + ".json")
     with locked():
-        record = json.loads(path.read_text()) if path.exists() else {
+        created = not path.exists()
+        record = json.loads(path.read_text()) if not created else {
             "key": key, "kind": kind, "id": sid, "scope": scope, "since": time.time(), "state": {}}
         state = restore(record["state"])
         # Any newer hook invalidates the previous two-refresh completion proof,
@@ -338,6 +339,12 @@ def report(kind, payload):
             state.apply(data)
         record["state"], record["updated"] = save_state(state), time.time()
         atomic(path, record)
+        if bound and bound.get("socket") and bound.get("pane") and (starting or event == "UserPromptSubmit" or created):
+            ref = STORE / (key_for("pane", bound["pane"], bound["socket"]) + ".ref")
+            if not ref.exists() or ref.read_text() != key:
+                # Already holding the observation lock. A partial reference is
+                # ignored by readers and the ordinary candidate scan remains valid.
+                ref.write_text(key)
 
 
 class ReadOnlyCodex:
@@ -463,9 +470,33 @@ def inspect_codex(record, client, thread=None, latest=None):
     return state
 
 
+def observation_paths(store, active):
+    # Hook-written per-pane references keep a quiet pane reachable even
+    # behind a burst of unrelated events. Also support pre-upgrade files.
+    live = set()
+    for socket_name, pane in active:
+        ref = store / (key_for("pane", pane, socket_name) + ".ref")
+        try:
+            key = ref.read_text()
+            if re.fullmatch("[a-f0-9]{64}", key):
+                live.add(store / (key + ".json"))
+        except OSError:
+            pass
+    recent = []
+    for path in store.glob("*.json"):
+        try:
+            recent.append((path.stat().st_mtime_ns, path))
+        except OSError:
+            continue
+    recent.sort(reverse=True)
+    # Clean historical records in bounded batches. Normally only live records remain.
+    return list(dict.fromkeys([p for _, p in recent if p in live] +
+                              [p for _, p in recent[:max(256, len(active) * 2)]]))
+
+
 def snapshot():
     import codex_shared
-    fmt = "#{session_windows}|#{session_attached}|#{session_created}|#{session_activity}|#{@tmuxes_agent}|#{session_name}"
+    fmt = "#{session_windows}|#{session_attached}|#{session_created}|#{session_activity}|#{@tmuxes_agent}|v2:#{pid}:#{session_id}:#{destroy-unattached}|#{session_name}"
     result = subprocess.run(["tmux", "list-sessions", "-F", fmt], capture_output=True, text=True, timeout=3)
     if result.returncode:
         if any(x in result.stderr for x in ("no server running", "no sessions", "error connecting")):
@@ -478,9 +509,8 @@ def snapshot():
     clients = {}
     deadline = time.monotonic() + 3
     try:
-        paths = sorted(STORE.glob("*.json"), key=lambda p: p.stat().st_mtime, reverse=True)
-        incomplete = len(paths) > 64
-        for path in paths[:64]:
+        paths = observation_paths(STORE, panes)
+        for path in paths:
             try:
                 record = json.loads(path.read_text())
                 bound = record.get("binding") or {}
@@ -542,8 +572,6 @@ def snapshot():
                     record.pop("verified", None)
                 if bound and not session and (record["kind"] != "codex" or foreground):
                     phase, reason = "unknown", ""
-                if incomplete and phase in ("idle", "settling"):
-                    phase, reason, capability = "unknown", "", "limited"
                 records.append({"key": record["key"], "kind": record["kind"], "id": record["id"],
                                 "state": phase, "reason": reason, "session": session,
                                 "lastEvent": record.get("state", {}).get("event", ""),
@@ -560,7 +588,8 @@ def snapshot():
                 # Persist verification/resolved-task metadata, never over a
                 # newer event or a newer foreground observation revision.
                 with locked():
-                    latest = json.loads(path.read_text())
+                    raw = path.read_text()
+                    latest = json.loads(raw)
                     if (latest.get("updated") == record.get("updated")
                             and (not foreground or latest.get("state", {}).get("revision") == record.get("state", {}).get("revision"))):
                         if record["kind"] == "codex" and foreground:
@@ -580,7 +609,8 @@ def snapshot():
                             latest["verified"] = record["verified"]
                         else:
                             latest.pop("verified", None)
-                        atomic(path, latest)
+                        if record["kind"] == "codex" and json.dumps(latest, ensure_ascii=True) != raw:
+                            atomic(path, latest)
                     else:
                         records[-1].update(state="unknown", reason="", capability="limited")
             except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError):
@@ -608,6 +638,11 @@ def snapshot():
                 current = json.loads(path.read_text())
                 if current.get("updated") == updated and current.get("since") == since:
                     path.unlink(missing_ok=True)
+                    binding_info = current.get("binding") or {}
+                    if binding_info.get("socket") and binding_info.get("pane"):
+                        ref = STORE / (key_for("pane", binding_info["pane"], binding_info["socket"]) + ".ref")
+                        if ref.exists() and ref.read_text() == key:
+                            ref.unlink(missing_ok=True)
             except (OSError, ValueError):
                 pass
     for record in records:

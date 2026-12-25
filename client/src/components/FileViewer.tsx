@@ -16,15 +16,21 @@ interface Props {
   onOpenFile?: (file: OpenFile) => void;
   sourceLabel?: string;
   active?: boolean;
+  warm?: boolean;
 }
 
 /** New undo checkpoint after this idle gap, so a burst of typing collapses
  *  into a single undo step. */
 const COALESCE_MS = 500;
+function checkpoint(history: string[], value: string): string[] {
+  let n = value.length, start = history.length;
+  while (start > 0 && history.length - start < 99 && (n += history[start - 1].length) < 4 * 1024 * 1024) start--;
+  return [...history.slice(start), value];
+}
 
 /** Read-only preview + editor for a text file. Editable only when the file is
  *  text and was not truncated (saving a truncated preview would lose data). */
-export function FileViewer({ file, onClose, onOpenFile, sourceLabel, active = true }: Props) {
+export function FileViewer({ file, onClose, onOpenFile, sourceLabel, active = true, warm = true }: Props) {
   const { settings } = useSettings();
   const { t } = useI18n();
   const taRef = useRef<HTMLTextAreaElement>(null);
@@ -68,7 +74,7 @@ export function FileViewer({ file, onClose, onOpenFile, sourceLabel, active = tr
     loadedVersion.current = null; setVersion(null); setExternalChange(false);
     editRevision.current = 0;
     setRendered(kind === 'markdown');
-  }, [file.targetId, file.session, file.path, kind]);
+  }, [file.targetId, file.identity ?? file.session, file.path, kind]);
 
   useEffect(() => {
     if (!active) return;
@@ -76,11 +82,12 @@ export function FileViewer({ file, onClose, onOpenFile, sourceLabel, active = tr
       visible: () => !document.hidden,
       read: async (signal) => {
         const force = forceReload.current; forceReload.current = false;
-        const revision = editRevision.current;
+        const revision = editRevision.current, previousVersion = loadedVersion.current;
         const mode = media ? 'media' : latest.current.saving || !force && latest.current.text !== latest.current.baseline ? 'metadata' : 'text';
-        return { ...await api.getFileUpdate(file, force ? null : loadedVersion.current, mode, signal), force, revision };
+        return { ...await api.getFileUpdate(file, force ? null : loadedVersion.current, mode, signal), force, revision, previousVersion };
       },
-      result: ({ version: next, preview: p, force, revision }) => {
+      result: ({ version: next, preview: p, force, revision, previousVersion }) => {
+        if (previousVersion !== loadedVersion.current) return;
         setLoadError(null); setLoading(false);
         if (latest.current.saving) return;
         const changed = loadedVersion.current !== next;
@@ -136,7 +143,7 @@ export function FileViewer({ file, onClose, onOpenFile, sourceLabel, active = tr
   const onType = (next: string) => {
     const now = Date.now();
     if (now - lastEditRef.current > COALESCE_MS) {
-      setPast((p) => [...p, text]); // checkpoint = value at start of this burst
+      setPast((p) => checkpoint(p, text)); // checkpoint = value at start of this burst
       setFuture([]);
     }
     lastEditRef.current = now;
@@ -149,7 +156,7 @@ export function FileViewer({ file, onClose, onOpenFile, sourceLabel, active = tr
   const undo = () => {
     if (past.length === 0) return;
     const prev = past[past.length - 1];
-    setFuture((f) => [...f, text]);
+    setFuture((f) => checkpoint(f, text));
     setPast((p) => p.slice(0, -1));
     setText(prev);
     latest.current.text = prev; editRevision.current++;
@@ -159,7 +166,7 @@ export function FileViewer({ file, onClose, onOpenFile, sourceLabel, active = tr
   const redo = () => {
     if (future.length === 0) return;
     const next = future[future.length - 1];
-    setPast((p) => [...p, text]);
+    setPast((p) => checkpoint(p, text));
     setFuture((f) => f.slice(0, -1));
     setText(next);
     latest.current.text = next; editRevision.current++;
@@ -173,7 +180,8 @@ export function FileViewer({ file, onClose, onOpenFile, sourceLabel, active = tr
     setSaving(true);
     setSaveError(null);
     try {
-      await api.saveFile(file.targetId, file.session, file.path, text, externalChange ? null : loadedVersion.current);
+      const saved = await api.saveFile(file.targetId, file.session, file.path, text, externalChange ? null : loadedVersion.current);
+      loadedVersion.current = saved.version; setVersion(saved.version);
       setBaseline(text);
       latest.current.baseline = text;
       setExternalChange(false);
@@ -251,8 +259,8 @@ export function FileViewer({ file, onClose, onOpenFile, sourceLabel, active = tr
       {externalChange && <div className="viewer-msg" role="status">{t.fileChangedUnsaved}</div>}
 
       <div className="viewer-body">
-        {version && kind === 'image' && <ImageViewer key={file.path} url={`${fileContentUrl(file.targetId, file.session, file.path)}&version=${encodeURIComponent(version)}`} />}
-        {version && kind === 'pdf' && <Suspense fallback={<div className="viewer-msg">{t.loading}</div>}><PdfViewer key={file.path} url={`${fileContentUrl(file.targetId, file.session, file.path)}&version=${encodeURIComponent(version)}`} /></Suspense>}
+        {version && kind === 'image' && <ImageViewer warm={warm} key={file.path} url={`${fileContentUrl(file.targetId, file.session, file.path)}&version=${encodeURIComponent(version)}`} />}
+        {version && kind === 'pdf' && <Suspense fallback={<div className="viewer-msg">{t.loading}</div>}><PdfViewer active={active} warm={warm} key={file.path} url={`${fileContentUrl(file.targetId, file.session, file.path)}&version=${encodeURIComponent(version)}`} /></Suspense>}
         {loading && <div className="viewer-msg">{t.loading}</div>}
         {loadError && <div className="viewer-msg error">{loadError}</div>}
         {preview && preview.binary && <div className="viewer-msg">{t.binaryNotShown}</div>}

@@ -200,10 +200,11 @@ def page(stream, stat, source, kind, sid, raw="", direction="newer"):
 
 
 def read(session, raw="", direction="newer"):
-    from native import STORE, alive, command
+    from native import STORE, alive, command, observation_paths
     import codex_shared
     empty = {"availability": "unavailable", "source": None, "messages": []}
-    if not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", session) or direction not in ("newer", "older"):
+    if (session != session.strip() or not re.fullmatch(r"[\w ()+-]{1,128}", session)
+            or direction not in ("newer", "older")):
         return empty
     try:
         pane, socket, owner = codex_shared.active_pane(session)
@@ -211,7 +212,7 @@ def read(session, raw="", direction="newer"):
             import codex_messages
             return codex_messages.read(session, pane, socket, owner, raw, direction)
         candidates = []
-        paths = sorted(STORE.glob("*.json"), key=lambda p: p.stat().st_mtime, reverse=True)[:64]
+        paths = observation_paths(STORE, [(socket, pane)])
         for path in paths:
             try:
                 record = json.loads(path.read_text())
@@ -243,16 +244,32 @@ def read(session, raw="", direction="newer"):
                 if meta is None:
                     return {**empty, "availability": "unsupported"}
             else:
-                stream.seek(0)
-                sample = stream.read(64 * 1024)
+                # Forks can have megabytes of parent entries before the first
+                # child row. Verify complete JSON records at the newest edge.
                 valid = False
-                for line in sample.splitlines():
-                    try:
-                        row = json.loads(line)
-                        valid = valid or (row.get("sessionId") == sid and row.get("type") in ("user", "assistant")
-                                          and isinstance(row.get("message"), dict))
-                    except (ValueError, TypeError):
-                        pass
+                end = stat.st_size
+                remaining = BUDGET
+                suffix = b""
+                while remaining > 0 and end > 0 and not valid:
+                    count = min(256 * 1024, remaining, end)
+                    end -= count
+                    remaining -= count
+                    stream.seek(end)
+                    lines = (stream.read(count) + suffix).split(b"\n")
+                    suffix = lines.pop(0) if end else b""
+                    for line in reversed(lines):
+                        try:
+                            row = json.loads(line)
+                            if (isinstance(row, dict) and row.get("sessionId") == sid
+                                    and row.get("type") in ("user", "assistant") and not row.get("isSidechain")
+                                    and isinstance(row.get("message"), dict)):
+                                valid = True
+                                break
+                        except (ValueError, TypeError):
+                            continue
+                if not valid and end > 0:
+                    stream.seek(0)
+                    valid = any(message(line, 0, kind, sid) for line in stream.read(64 * 1024).splitlines())
                 if not valid:
                     return {**empty, "availability": "unsupported"}
             source = digest(json.dumps([record["key"], record["binding"], str(path), stat.st_dev, stat.st_ino,
@@ -263,12 +280,12 @@ def read(session, raw="", direction="newer"):
             if (final.st_size < stat.st_size or (final.st_size == stat.st_size and final.st_mtime_ns != stat.st_mtime_ns)
                     or (current_file.st_dev, current_file.st_ino) != (stat.st_dev, stat.st_ino)):
                 return empty
-            if not alive(record["binding"]) or command(["tmux", "display-message", "-p", "-t", session, "#{pane_id}"]) != pane:
+            if not alive(record["binding"]) or command(["tmux", "display-message", "-p", "-t", "=" + session + ":", "#{pane_id}"]) != pane:
                 return empty
             # /new or /resume can replace the record without changing the TUI
             # process or pane. Recheck the current owner before releasing text.
             latest = []
-            for candidate in sorted(STORE.glob("*.json"), key=lambda p: p.stat().st_mtime, reverse=True)[:64]:
+            for candidate in observation_paths(STORE, [(socket, pane)]):
                 try:
                     item = json.loads(candidate.read_text())
                     if item.get("binding") == record["binding"]:

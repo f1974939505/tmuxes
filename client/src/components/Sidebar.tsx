@@ -68,6 +68,7 @@ export function Sidebar({
     [],
   );
 
+  const scope = JSON.stringify([selection?.targetId, selection?.session, selection?.identity]);
   const selectedTarget = selection ? targets.find((t) => t.id === selection.targetId) : undefined;
   const fileBrowsingEnabled = !selectedTarget || selectedTarget.kind !== 'winlocal';
 
@@ -124,7 +125,7 @@ export function Sidebar({
             </button>
           </div>
           {bottomTab === 'files' ? (
-            <FileExplorer
+            <FileExplorer key={scope}
               selection={selection}
               openFile={openFile}
               enabled={fileBrowsingEnabled}
@@ -132,7 +133,7 @@ export function Sidebar({
               onOpenFile={onOpenFile}
             />
           ) : (
-            <GitPanel selection={selection} enabled={fileBrowsingEnabled} onOpenText={onOpenText} />
+            <GitPanel key={scope} selection={selection} enabled={fileBrowsingEnabled} onOpenText={onOpenText} />
           )}
         </div>
       </div>

@@ -39,6 +39,7 @@ export class WinShellSession {
   private pendingClients = new Set<ShellClient>();
   private readonly screen: TerminalScreen;
   private disposed = false;
+  private owner?: ShellClient;
   /** epoch seconds of last pty output — drives idle/attention detection */
   private lastActivity = nowEpoch();
 
@@ -49,7 +50,9 @@ export class WinShellSession {
     private readonly onClosed: (name: string) => void,
     cols = 80, rows = 24,
   ) {
-    this.screen = new TerminalScreen(cols, rows);
+    this.screen = new TerminalScreen(cols, rows, paused => {
+      if (paused) this.ptyProc.pause?.(); else this.ptyProc.resume?.();
+    });
     this.ptyProc.onData((d) => this.onData(d));
     this.ptyProc.onExit(({ exitCode }) => this.onExit(exitCode));
   }
@@ -94,14 +97,19 @@ export class WinShellSession {
 
   detach(client: ShellClient): void {
     this.pendingClients.delete(client);
+    if (this.owner === client) this.owner = undefined;
     this.clients.delete(client); // pty stays alive — persistence across reconnects
   }
 
-  write(data: string | Buffer): void {
-    if (!this.disposed) this.ptyProc.write(data);
+  write(data: string | Buffer, ack?: () => void): void {
+    if (this.disposed) return;
+    if (ack && Buffer.isBuffer(data) && this.ptyProc.writeConfirmed) this.ptyProc.writeConfirmed(data, ack);
+    else { this.ptyProc.write(data); ack?.(); }
   }
 
-  resize(cols: number, rows: number): void {
+  resize(cols: number, rows: number, client?: ShellClient, claim = false): void {
+    if (client && this.owner && client !== this.owner && !claim) return;
+    if (client) this.owner = client;
     this.screen.resizePty(this.ptyProc, cols, rows, () => {
       for (const c of this.clients) if (c.isOpen()) c.sendControl({ type: 'geometry', cols, rows });
     });
@@ -238,9 +246,8 @@ export class WinShellManager {
     if (!s) {
       this.create({ name, cols, rows });
       s = this.sessions.get(name)!;
-    } else {
-      s.resize(cols, rows);
     }
+    s.resize(cols, rows, client);
     s.attach(client, ready);
     return s;
   }

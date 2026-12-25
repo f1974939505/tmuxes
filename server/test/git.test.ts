@@ -170,3 +170,9 @@ describe('isSafeBranchName', () => {
     expect(isSafeBranchName(`bad${NUL}name`)).toBe(false);
   });
 });
+
+it('preserves literal paths and parses NUL-delimited rename pairs', () => {
+  const status = parseGitStatus(['## main','MM 四 -> 五','R  new name','old name','?? new\nline',''].join('\0'));
+  expect(status.files.map(f => f.path)).toEqual(['四 -> 五', 'new name', 'new\nline']);
+  expect(status.files[1].originalPath).toBe('old name');
+});

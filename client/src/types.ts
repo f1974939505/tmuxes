@@ -13,6 +13,9 @@ export interface Target {
 }
 
 export interface SessionInfo {
+  identity?: string;
+  protectedSession?: boolean;
+  canSwitch?: boolean;
   name: string;
   windows: number;
   attached: boolean;
@@ -170,6 +173,7 @@ export interface GitDiffResult {
 
 /** A file opened in the right-hand viewer. */
 export interface OpenFile {
+  identity?: string;
   targetId: string;
   session: string;
   path: string;
@@ -193,20 +197,14 @@ export interface AgentMessages {
 }
 
 export interface Selection {
+  identity?: string;
+  protectedSession?: boolean;
+  canSwitch?: boolean;
   targetId: string;
   session: string;
 }
 
-export type SshState = 'hostkey' | 'authfail' | 'refused' | 'timeout';
-
-export type ServerControl =
-  | { type: 'restore'; cols: number; rows: number; data: string }
-  | { type: 'geometry'; cols: number; rows: number }
-  | { type: 'ready'; target: string; session: string }
-  | { type: 'ssh'; state: SshState; message: string }
-  | { type: 'error'; message: string }
-  | { type: 'exit'; code: number | null }
-  | { type: 'pong' };
+export type { SshState, ServerControl } from '../../server/src/ws/protocol';
 
 /** UI-facing connection status for the terminal panel. */
 export type ConnStatus =

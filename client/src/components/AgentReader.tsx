@@ -55,11 +55,18 @@ export function AgentReader({ selection, active, onOpenFile }: { selection: Sele
         const continueSearch = result.jumpedToLatest && current.source === result.source && current.backfill === 'latest' && !result.messages.length && !latest;
         const searchBefore = current.before;
         const reset = latest || current.source !== result.source || result.reset || result.availability !== 'ready';
+        if (!reset && !backwards && !result.messages.length && !current.backfill &&
+            !result.limited && !result.oversized) {
+          current.after = result.after ?? current.after;
+          setError('');
+          setData(prev => prev && !prev.limited && prev.cwd === result.cwd ? prev : result);
+          return;
+        }
         // Capture history anchors after the network wait, at the user's current
         // position. A subsequent wheel/drag/key invalidates the queued adjustment.
         const height = element?.scrollHeight ?? 0;
         const viewportTop = element?.getBoundingClientRect().top ?? 0;
-        const firstVisible = [...element?.querySelectorAll<HTMLElement>('[data-reading-id]') ?? []]
+        const firstVisible = backwards && !reset && [...element?.querySelectorAll<HTMLElement>('[data-reading-id]') ?? []]
           .find(item => item.getBoundingClientRect().bottom > viewportTop);
         const anchor = firstVisible ? { id: firstVisible.dataset.readingId, top: firstVisible.getBoundingClientRect().top } : undefined;
         const layoutIntent = follow.current.revision;

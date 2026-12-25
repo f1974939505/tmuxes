@@ -15,6 +15,7 @@ interface PendingCommand {
   id: string;
   resolve: (result: CommandResult) => void;
   timer?: NodeJS.Timeout;
+  encoded?: boolean;
 }
 
 const SENSITIVE_SSH_OPTIONS = new Set([
@@ -89,7 +90,7 @@ function decodePayload(payload: string): string {
   return Buffer.from(payload.replace(/\s+/g, ''), 'base64').toString('utf8');
 }
 
-function scriptFor(id: string, command: string, input?: string, memoryOnly = false): string {
+function scriptFor(id: string, command: string, input?: string, memoryOnly = false, encoded = false, maxBytes = 10 * 1024 * 1024): string {
   const inputMarker = `__TMUXES_INPUT_${id}__`;
   const begin = `__TMUXES_BEGIN_${id}__`;
   const stderr = `__TMUXES_STDERR_${id}__`;
@@ -106,7 +107,7 @@ function scriptFor(id: string, command: string, input?: string, memoryOnly = fal
       `__tmuxes_memory=$( ${run} 2>&1 )`,
       `__tmuxes_code=$?`,
       `printf '\\n${begin}\\n%s\\n' "$__tmuxes_code"`,
-      `printf '%s' "$__tmuxes_memory" | base64`,
+      encoded ? `printf '%s' "$__tmuxes_memory"` : `printf '%s' "$__tmuxes_memory" | base64`,
       `printf '\\n${stderr}\\n\\n${end}\\n'`,
       `unset __tmuxes_memory`,
     ].join('\n') + '\n';
@@ -117,6 +118,9 @@ function scriptFor(id: string, command: string, input?: string, memoryOnly = fal
     `__tmuxes_err=$(mktemp "\${TMPDIR:-/tmp}/tmuxes-err.XXXXXX") || { rm -f "$__tmuxes_out"; exit 125; }`,
     `{ ${run}\n} > "$__tmuxes_out" 2> "$__tmuxes_err"`,
     `__tmuxes_code=$?`,
+    `if [ "$(wc -c < "$__tmuxes_out")" -gt ${Math.min(10 * 1024 * 1024, maxBytes)} ] || [ "$(wc -c < "$__tmuxes_err")" -gt 524288 ]; then`,
+    `  : > "$__tmuxes_out"; printf '%s' 'Output too large to display' > "$__tmuxes_err"; __tmuxes_code=1`,
+    'fi',
     `printf '\\n${begin}\\n'`,
     `printf '%s\\n' "$__tmuxes_code"`,
     `base64 < "$__tmuxes_out"`,
@@ -130,7 +134,9 @@ function scriptFor(id: string, command: string, input?: string, memoryOnly = fal
 class SshManagementSession {
   readonly generation = ++nextGeneration;
   private readonly child: ChildProcessWithoutNullStreams;
-  private queue: Promise<void> = Promise.resolve();
+  private queue: { command: string; input?: string; opts: RunOptions; at: number;
+    resolve: (result: CommandResult) => void }[] = [];
+  private running = false;
   private stdout = '';
   private sshStderr = '';
   private recoverySuppressed = false;
@@ -174,16 +180,34 @@ class SshManagementSession {
   }
 
   run(command: string, input: string | undefined, opts: RunOptions): Promise<CommandResult> {
-    const next = this.queue
-      .catch(() => {
-        /* keep later commands moving */
-      })
-      .then(() => this.runNow(command, input, opts));
-    this.queue = next.then(
-      () => undefined,
-      () => undefined,
-    );
-    return next;
+    if (this.closed) return Promise.resolve(offline());
+    if (this.queue.length >= (opts.priority === 'control' ? 128 : 120))
+      return Promise.resolve({ code: 1, signal: null, stdout: '', stderr: 'Target busy. Retry after pending work finishes.' });
+    return new Promise(resolve => {
+      this.queue.push({ command, input, opts, at: Date.now(), resolve });
+      void this.drain();
+    });
+  }
+
+  private async drain(): Promise<void> {
+    if (this.running) return;
+    this.running = true;
+    try {
+      const weight = { control: 0, interactive: 1, normal: 2, bulk: 3 };
+      while (this.queue.length) {
+        const score = (item: typeof this.queue[number]) => item.at + 1000 * weight[item.opts.priority ?? 'normal'];
+        this.queue.sort((a, b) => score(a) - score(b));
+        const item = this.queue.shift()!;
+        const { command, input, opts } = item;
+        if (this.closed) { item.resolve(offline()); continue; }
+        if (opts.signal?.aborted || Date.now() - item.at > (opts.timeoutMs ?? 15000)) {
+          item.resolve({ code: 1, signal: null, stdout: '', stderr: 'Request cancelled or expired before execution' });
+          continue;
+        }
+        try { item.resolve(await this.runNow(command, input, opts)); }
+        catch { item.resolve(offline()); this.dispose(); }
+      }
+    } finally { this.running = false; }
   }
 
   private runNow(command: string, input: string | undefined, opts: RunOptions): Promise<CommandResult> {
@@ -192,7 +216,7 @@ class SshManagementSession {
 
     const id = randomUUID().replace(/-/g, '');
     return new Promise((resolve) => {
-      const pending: PendingCommand = { id, resolve };
+      const pending: PendingCommand = { id, resolve, encoded: opts.encoded };
       this.pending = pending;
       if (opts.timeoutMs) {
         pending.timer = setTimeout(() => {
@@ -201,7 +225,7 @@ class SshManagementSession {
         }, opts.timeoutMs);
       }
 
-      this.child.stdin.write(scriptFor(id, command, input, opts.memoryOnly), (err) => {
+      this.child.stdin.write(scriptFor(id, command, input, opts.memoryOnly, opts.encoded, opts.maxBytes), (err) => {
         if (err) { this.finishPending(null, null, err.message); this.dispose(false); }
       });
     });
@@ -231,7 +255,8 @@ class SshManagementSession {
     if (codeLineEnd < 0 || codeLineEnd > stderrIndex) return;
 
     const code = Number(this.stdout.slice(stdoutStart, codeLineEnd)) || 0;
-    const out = decodePayload(this.stdout.slice(codeLineEnd + 1, stderrIndex));
+    const payload = this.stdout.slice(codeLineEnd + 1, stderrIndex);
+    const out = pending.encoded ? payload : decodePayload(payload);
     const err = decodePayload(this.stdout.slice(stderrIndex + stderr.length, endIndex));
     this.stdout = this.stdout.slice(endIndex + end.length);
     this.resolvePending({ code, signal: null, stdout: out, stderr: err });

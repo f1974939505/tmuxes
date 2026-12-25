@@ -81,6 +81,21 @@ class NativeTests(unittest.TestCase):
             daemon.assert_not_called()
         self.assertEqual(list(self.base.glob("*.json")), [])
 
+    def test_quiet_pane_survives_unrelated_records_without_overwriting_it(self):
+        from types import SimpleNamespace
+        bound = {"socket": "/sock", "pane": "%1", "pid": 20, "stamp": "x"}
+        with patch.object(native, "binding", return_value=bound):
+            native.report("claude", {"session_id": "root", "hook_event_name": "UserPromptSubmit"})
+        live = next(self.base.glob("*.json"))
+        for i in range(300):
+            (self.base / (str(i) + ".json")).write_text("{}")
+        with patch.object(native.subprocess, "run", return_value=SimpleNamespace(returncode=0, stdout="", stderr="")), \
+                patch.object(native, "command", return_value="%1|/sock|0|1|1|current"), \
+                patch.object(native, "alive", return_value=True), patch.object(native, "atomic") as write:
+            self.assertIn(live, native.observation_paths(self.base, [("/sock", "%1")]))
+            self.assertEqual(native.snapshot()["observers"][0]["state"], "running")
+            write.assert_not_called()
+
     def test_live_pane_observation_is_not_expired_by_age(self):
         from types import SimpleNamespace
         bound = {"socket": "/sock", "pane": "%1", "pid": 20, "stamp": "x"}

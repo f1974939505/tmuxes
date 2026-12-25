@@ -86,10 +86,8 @@ export function sshClientArgs(
  * - tty:true (interactive attach) → -tt forces a remote PTY (and SIGWINCH
  *   propagation). BatchMode is left default so host-key/agent prompts surface
  *   in the terminal. tmuxes does not force ServerAliveInterval; users can set
- *   keepalives in ~/.ssh/config if their site allows them. Remote args are NOT
- *   quoted here: this argv is handed to a PTY where the remote command words go
- *   to ssh as separate argv elements and our inputs are already allowlist-
- *   validated.
+ *   keepalives in ~/.ssh/config if their site allows them. Quote names with
+ *   spaces or shell punctuation even for an interactive attachment.
  */
 export function remoteTmux(
   t: Target,
@@ -104,7 +102,7 @@ export function remoteTmux(
         multiplex: opts.multiplex,
       }),
       'tmux',
-      ...sub,
+      ...sub.map(arg => /^[A-Za-z0-9_=-]+$/.test(arg) ? arg : sshQuote(arg)),
     ];
   }
 
@@ -191,11 +189,16 @@ export function newSessionArgv(
 }
 
 /** Build an interactive attach argv (run inside a PTY) for a local / ssh / wsl target. */
-export function attachArgv(t: Target, session: string): { file: string; args: string[] } {
-  const sub = ['new-session', '-A', '-s', session]; // NO -d: the PTY supplies the terminal
-  let argv: string[];
-  if (t.kind === 'local') argv = localTmux(sub);
-  else if (t.kind === 'wsl') argv = wslTmux(t.distro ?? '', sub, { tty: true });
-  else argv = remoteTmux(t, sub, { tty: true });
-  return { file: argv[0], args: argv.slice(1) };
+export function attachArgv(t: Target, session: string, viewToken?: string): { file: string; args: string[] } {
+  const args = ['attach-session', '-t', '=' + session];
+  if (!viewToken) {
+    const argv = t.kind === 'local' ? localTmux(args) : t.kind === 'wsl'
+      ? wslTmux(t.distro ?? '', args, { tty: true }) : remoteTmux(t, args, { tty: true });
+    return { file: argv[0], args: argv.slice(1) };
+  }
+  const env = ['env', 'TERM=xterm-256color', 'TMUXES_VIEW=' + viewToken, 'tmux', ...args];
+  if (t.kind === 'wsl') return { file: 'wsl.exe', args: ['-d', t.distro!, '--exec', ...env] };
+  if (t.kind === 'local') return { file: env[0], args: env.slice(1) };
+  const ssh = sshClientArgs(t, { tty: true, batchMode: true, connectTimeout: config.ssh.connectTimeoutTty });
+  return { file: ssh[0], args: [...ssh.slice(1), ...env.map(sshQuote)] };
 }

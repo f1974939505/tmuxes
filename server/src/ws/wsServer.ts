@@ -4,8 +4,8 @@ import type { Duplex } from 'node:stream';
 import { WebSocketServer, type WebSocket } from 'ws';
 import { config } from '../config.js';
 import { getTarget, isValidTargetId, type Target } from '../targets.js';
-import { isValidSessionName, isValidDimension } from '../validate.js';
-import { TerminalSession, track, existingTerminal } from './terminalSession.js';
+import { isExistingSessionName, isValidSessionName, isValidDimension } from '../validate.js';
+import { TerminalSession, track, existingTerminal, parkedTerminal, registry } from './terminalSession.js';
 import { winShell, type ShellClient } from '../winshell/manager.js';
 import type { ClientControl } from './protocol.js';
 import { log } from '../logger.js';
@@ -65,7 +65,8 @@ function attachWinShell(ws: WebSocket, target: Target, session: string, cols: nu
 
   ws.on('message', (data, isBinary) => {
     if (isBinary) {
-      shellSession.write(rawInput(data));
+      const bytes = rawInput(data);
+      shellSession.write(bytes, () => client.sendControl({ type: 'inputAck', bytes: bytes.length }));
       return;
     }
     let msg: ClientControl;
@@ -76,7 +77,7 @@ function attachWinShell(ws: WebSocket, target: Target, session: string, cols: nu
     }
     if (!msg || typeof msg !== 'object' || Array.isArray(msg)) return;
     if (msg.type === 'resize' && isValidDimension(msg.cols) && isValidDimension(msg.rows)) {
-      shellSession.resize(msg.cols, msg.rows);
+      shellSession.resize(msg.cols, msg.rows, client, msg.claim);
     } else if (msg.type === 'ping') {
       client.sendControl({ type: 'pong' });
     }
@@ -142,24 +143,35 @@ export function attachWebSocket(server: HttpServer): void {
     const target = getTarget(targetId);
     if (!target) return reject(socket, 404, 'Not Found');
     if (target.kind === 'ssh' && !sshTargetConnected(target)) return reject(socket, 503, 'SSH requires manual connection');
-    if (!isValidSessionName(session)) return reject(socket, 400, 'Bad Request');
+    if (!(target.kind === 'winlocal' ? isValidSessionName(session) : isExistingSessionName(session)))
+      return reject(socket, 400, 'Bad Request');
 
+    const view = url.searchParams.get('view') || undefined;
+    const identity = url.searchParams.get('identity') || undefined;
+    if ((view && !/^[a-f0-9-]{36}$/.test(view)) || (identity && !/^\d+:\$\d+$/.test(identity)))
+      return reject(socket, 400, 'Bad Request');
     const colsRaw = Number(url.searchParams.get('cols'));
     const rowsRaw = Number(url.searchParams.get('rows'));
     const cols = isValidDimension(colsRaw) ? colsRaw : 80;
     const rows = isValidDimension(rowsRaw) ? rowsRaw : 24;
 
     wss.handleUpgrade(req, socket, head, (ws) => {
-      log.info(`attach ${target.id}/${session} (${cols}x${rows})`);
+      log.info(`attach kind=${target.kind} mode=${view ? 'view' : 'session'} (${cols}x${rows})`);
       if (target.kind === 'winlocal') {
         attachWinShell(ws, target, session, cols, rows);
         return;
       }
       try {
-        const existing = existingTerminal(target.id, session);
-        if (existing) { existing.attach(ws, cols, rows); return; }
-        const ts = new TerminalSession(ws, target, session, cols, rows);
-        track(ts);
+        if (view && [...registry].some(item => item.targetId === target.id && item.view === view && !item.idle)) {
+          ws.close(1013, 'Existing terminal still busy'); return;
+        }
+        const existing = view ? parkedTerminal(target.id, view, session) : existingTerminal(target.id, session);
+        if (existing) { existing.attach(ws, cols, rows, session, identity); return; }
+        // Duplicate mounts must not fan out into concurrent SSH handshakes.
+        if (target.kind === 'ssh' && [...registry].some(item => item.starting && item.targetId === target.id)) {
+          ws.close(1013, 'Terminal connection already in progress'); return;
+        }
+        track(new TerminalSession(ws, target, session, cols, rows, view, identity));
       } catch {
         ws.close(1011, 'Terminal launch failed; reconnect manually');
       }

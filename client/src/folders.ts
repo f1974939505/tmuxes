@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useMemo, useCallback, useEffect, useRef, useState } from 'react';
 import { api } from './api';
 
 /** A virtual folder used to organize tmux sessions in the sidebar tree.
@@ -181,13 +181,14 @@ export function useFolders(targetId: string, enabled: boolean, pauseOnError = fa
     [targetId, applySlice, saveToServer],
   );
 
+  const ids = useMemo(() => new Set(slice.folders.map(f => f.id)), [slice.folders]);
   const folderOf = useCallback(
     (sessionName: string): string | null => {
       const id = slice.assign[sessionName];
-      if (id && slice.folders.some((f) => f.id === id)) return id;
+      if (id && ids.has(id)) return id;
       return null;
     },
-    [slice],
+    [slice, ids],
   );
 
   const addFolder = useCallback(

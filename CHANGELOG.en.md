@@ -4,6 +4,11 @@
 
 [Current features and latest source changes](./README.en.md#-changelog). Entries below describe their original versions; use the README for current connection, safety and integration behavior.
 
+### 0.1.32 (2026-12-12)
+
+- The toolbar runs `codex`. Update each target's integration to follow the current conversation across `/new`, `/resume` and `/fork`.
+- Codex reading uses native message pagination. Completion checks cover background terminals, descendants and goals. You can still type `codex --no-daemon` manually.
+
 ### 0.1.31 (2026-11-27)
 
 - **Codex completion alerts:** verify the latest related turn and subagent background work using session identity and native record structure. Resumed records from older versions remain compatible.

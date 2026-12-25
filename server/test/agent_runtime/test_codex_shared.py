@@ -131,6 +131,19 @@ class SharedTests(unittest.TestCase):
         self.assertEqual(self.snapshot(), [])
         self.assertFalse(cache.exists())
 
+    def test_transient_lookup_loss_keeps_progress_but_invalidates_green(self):
+        self.client.status = {"type": "active"}
+        self.snapshot()
+        self.client.status = {"type": "idle"}
+        self.assertEqual(self.snapshot()[0]["state"], "settling")
+        shared.connect.side_effect = OSError("temporarily unavailable")
+        self.assertEqual(self.snapshot(), [])
+        shared.connect.side_effect = None
+        with patch.object(time, "time", return_value=time.time() + 4):
+            self.assertEqual(self.snapshot()[0]["state"], "settling")
+        with patch.object(time, "time", return_value=time.time() + 7):
+            self.assertEqual(self.snapshot()[0]["reason"], "done")
+
     def test_child_and_monitor_must_settle_before_green(self):
         self.client.turn = None
         self.snapshot()

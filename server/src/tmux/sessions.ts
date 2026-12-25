@@ -18,7 +18,7 @@ import {
 import { isValidSessionName } from '../validate.js';
 import { applyNativeObservers, type NativeObserver } from '../nativeObservers.js';
 import { sshConnectionGeneration, sshTargetConnected, sshTargetStatus } from '../sshManagement.js';
-import { existingTerminal } from '../ws/terminalSession.js';
+import { existingTerminal, registry } from '../ws/terminalSession.js';
 
 export type LaunchAgent = 'claude' | 'codex' | 'opencode' | 'hermes';
 
@@ -68,11 +68,12 @@ export async function listSessionSnapshot(target: Target): Promise<Snapshot> {
   const generation = target.kind === 'ssh' ? sshConnectionGeneration(target) : undefined;
   const cached = snapshots.get(target.id);
   if (cached && cached.generation === generation && (cached.at === Infinity || Date.now() - cached.at < 5000)) return cached.value;
+  const started = Date.now();
   const entry = { at: Infinity, generation, value: readSessionSnapshot(target) };
   snapshots.set(target.id, entry);
   try {
     const result = await entry.value;
-    entry.at = Date.now();
+    entry.at = started;
     return result;
   } catch (error) {
     if (snapshots.get(target.id) === entry) snapshots.delete(target.id);
@@ -81,20 +82,33 @@ export async function listSessionSnapshot(target: Target): Promise<Snapshot> {
 }
 
 async function readSessionSnapshot(target: Target): Promise<Snapshot> {
+  const watchers = [...registry].filter(t => t.targetId === target.id).map(t => t.movementWatcher()).filter(Boolean);
+  const clients = watchers.length
+    ? "tmux list-clients -F 'TMUXES_CLIENT|#{client_pid}|#{pid}|#{session_id}|#{session_name}' 2>/dev/null || :; " : "";
   const fallback = `tmux list-sessions -F ${sshQuote(SESSION_FORMAT)}`;
-  const script = `if [ -f "$HOME/.local/share/tmuxes/observer/native.py" ]; then python3 "$HOME/.local/share/tmuxes/observer/native.py" snapshot 2>/dev/null || { printf 'TMUXES_NATIVE_FAILED\\n'; ${fallback}; }; else ${fallback}; fi`;
+  const script = clients + `if [ -r /proc/self/environ ] && command -v grep >/dev/null; then printf 'TMUXES_VIEW_V1\\n'; fi; if [ -f "$HOME/.local/share/tmuxes/observer/native.py" ]; then python3 "$HOME/.local/share/tmuxes/observer/native.py" snapshot 2>/dev/null || { printf 'TMUXES_NATIVE_FAILED\\n'; ${fallback}; }; else ${fallback}; fi`;
   // One existing management request; observation happens locally on the target.
   const r = await runTargetCommand(target, (opts) => commandArgv(target, ['sh', '-c', script], opts),
     { timeoutMs: timeoutFor(target) });
   if (r.code === 0) {
+    if (watchers.length) {
+      r.stdout = r.stdout.replace(/^TMUXES_CLIENT\|(\d+)\|(\d+)\|(\$\d+)\|([^\n]*)\n/gm,
+        (_line, client, server, id, name) => {
+          for (const watch of watchers) watch?.(Number(client), Number(server), name, server + ':' + id);
+          return '';
+        });
+    }
+    const canSwitch = r.stdout.startsWith('TMUXES_VIEW_V1\n') && process.env.TMUXES_TERMINAL_MODE !== 'session';
+    r.stdout = r.stdout.replace(/^TMUXES_VIEW_V1\n/, '');
+    const parse = (raw: string) => parseSessions(raw).map(s => ({ ...s, canSwitch: canSwitch && !s.protectedSession }));
     if (r.stdout.startsWith('TMUXES_NATIVE_FAILED\n')) {
-      return { sessions: applyNativeObservers(parseSessions(r.stdout.slice('TMUXES_NATIVE_FAILED\n'.length)), []), observers: [] };
+      return { sessions: applyNativeObservers(parse(r.stdout.slice('TMUXES_NATIVE_FAILED\n'.length)), []), observers: [] };
     }
     if (r.stdout.startsWith('TMUXES_NATIVE_V1=')) {
       const data = JSON.parse(r.stdout.slice('TMUXES_NATIVE_V1='.length)) as { raw: string; observers: NativeObserver[] };
-      return { sessions: applyNativeObservers(parseSessions(data.raw), data.observers), observers: data.observers };
+      return { sessions: applyNativeObservers(parse(data.raw), data.observers), observers: data.observers };
     }
-    return { sessions: parseSessions(r.stdout), observers: [] };
+    return { sessions: parse(r.stdout), observers: [] };
   }
   // "no server running" / "no sessions" is the normal empty case.
   if (isEmptySessionsError(r.stderr)) return { sessions: [], observers: [] };
@@ -139,7 +153,7 @@ export async function createSession(
       const marked = await run(target, [
         'set-option',
         '-t',
-        name,
+        '=' + name + ':',
         '-q',
         AGENT_OPTION,
         agentInitialValue(augmented.kind),
@@ -148,9 +162,9 @@ export async function createSession(
     }
     // Type the command literally, then press Enter. Two send-keys calls so the
     // command text can never be misparsed as a key name.
-    const sent = await run(target, ['send-keys', '-t', name, '-l', augmented.command]);
+    const sent = await run(target, ['send-keys', '-t', '=' + name + ':', '-l', augmented.command]);
     if (sent.code !== 0) throw new TmuxError(502, firstStderrLine(sent.stderr));
-    const entered = await run(target, ['send-keys', '-t', name, 'Enter']);
+    const entered = await run(target, ['send-keys', '-t', '=' + name + ':', 'Enter']);
     if (entered.code !== 0) throw new TmuxError(502, firstStderrLine(entered.stderr));
   }
 
@@ -167,7 +181,7 @@ export async function launchAgentInSession(
   const set = await run(target, [
     'set-option',
     '-t',
-    name,
+    '=' + name + ':',
     '-q',
     AGENT_OPTION,
     agentInitialValue(agent),
@@ -179,9 +193,9 @@ export async function launchAgentInSession(
     throw new TmuxError(502, firstStderrLine(set.stderr));
   }
 
-  const send = await run(target, ['send-keys', '-t', name, '-l', augmented.command]);
+  const send = await run(target, ['send-keys', '-t', '=' + name + ':', '-l', augmented.command]);
   if (send.code !== 0) throw new TmuxError(502, firstStderrLine(send.stderr));
-  const enter = await run(target, ['send-keys', '-t', name, 'Enter']);
+  const enter = await run(target, ['send-keys', '-t', '=' + name + ':', 'Enter']);
   if (enter.code !== 0) throw new TmuxError(502, firstStderrLine(enter.stderr));
 }
 
@@ -191,7 +205,7 @@ export async function renameSession(
   newName: string,
 ): Promise<void> {
   if (!isValidSessionName(newName)) throw new TmuxError(400, 'invalid new session name');
-  const r = await run(target, ['rename-session', '-t', name, newName]);
+  const r = await run(target, ['rename-session', '-t', '=' + name, newName]);
   if (r.code === 0) {
     existingTerminal(target.id, name)?.rename(newName);
     return;
@@ -206,7 +220,7 @@ export async function renameSession(
 }
 
 export async function killSession(target: Target, name: string): Promise<void> {
-  const r = await run(target, ['kill-session', '-t', name]);
+  const r = await run(target, ['kill-session', '-t', '=' + name]);
   if (r.code === 0) return;
   if (/can't find session|session not found|no server running/i.test(r.stderr)) {
     throw new TmuxError(404, `session "${name}" not found`);
@@ -215,7 +229,7 @@ export async function killSession(target: Target, name: string): Promise<void> {
 }
 
 export async function listWindows(target: Target, name: string): Promise<WindowInfo[]> {
-  const r = await run(target, ['list-windows', '-t', name, '-F', WINDOW_FORMAT]);
+  const r = await run(target, ['list-windows', '-t', '=' + name, '-F', WINDOW_FORMAT]);
   if (r.code === 0) return parseWindows(r.stdout);
   if (/can't find session|session not found|no server running/i.test(r.stderr)) {
     throw new TmuxError(404, `session "${name}" not found`);

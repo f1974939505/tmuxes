@@ -61,3 +61,28 @@ it('serializes after queued output and geometry changes, without replaying devic
   expect(state.data).toContain('before');
   expect(state.data).not.toContain('\x1b[6n');
 });
+
+it('does not fill untouched alternate-screen cells with the current diff color', async () => {
+  const s = screen();
+  await write(s, '\x1b[?1049h\x1b[Hplain\x1b[3;1H\x1b[42m+ added');
+  const t = await restore((await snapshot(s))!);
+  expect(t.buffer.active.getLine(0)?.getCell(0)?.isBgDefault()).toBe(true);
+  expect(t.buffer.active.getLine(2)?.getCell(0)?.getBgColor()).toBe(2);
+  expect(t.buffer.active.getLine(4)?.getCell(23)?.isBgDefault()).toBe(true);
+  await new Promise<void>(resolve => t.write('!', resolve));
+  expect(t.buffer.active.getLine(2)?.getCell(7)?.getBgColor()).toBe(2);
+});
+it('restores the cursor after enabling full-height origin mode', async () => {
+  const s = screen();
+  await write(s, '\x1b[?6h\x1b[8;17H中文');
+  const t = await restore((await snapshot(s))!);
+  expect([t.buffer.active.cursorY, t.buffer.active.cursorX]).toEqual([7, 20]);
+});
+
+it('applies backpressure only while the headless parser queue is high', async () => {
+  const transitions: boolean[] = [];
+  const s = new TerminalScreen(80, 24, paused => transitions.push(paused));
+  cleanup.push(() => s.dispose());
+  await write(s, '\x1b[Hburst'.repeat(150000));
+  expect(transitions).toEqual([true, false]);
+});

@@ -146,6 +146,7 @@ async function runGit(
     target,
     (argvOpts) => commandArgv(target, ['git', ...configArgs, '-C', cwd, ...args], argvOpts),
     {
+      maxBytes: 4 * 1024 * 1024,
       timeoutMs: opts.action ? ACTION_TIMEOUT_MS : STATUS_TIMEOUT_MS,
     },
   );
@@ -227,13 +228,13 @@ function parseStatusPath(raw: string): { path: string; originalPath?: string } {
   };
 }
 
-function parseGitFileChange(line: string): GitFileChange | undefined {
+function parseGitFileChange(line: string, literal = false): GitFileChange | undefined {
   if (line.length < 4) return undefined;
   const index = line[0] ?? ' ';
   const worktree = line[1] ?? ' ';
   const rawPath = line.slice(3);
   if (!rawPath) return undefined;
-  const { path, originalPath } = parseStatusPath(rawPath);
+  const { path, originalPath } = literal ? { path: rawPath, originalPath: undefined } : parseStatusPath(rawPath);
   const untracked = index === '?' && worktree === '?';
   const conflicted = isConflictedStatus(index, worktree);
   return {
@@ -254,14 +255,18 @@ export function parseGitStatus(stdout: string): Pick<GitState, 'branch' | 'detac
   let header: ReturnType<typeof parseBranchHeader> = { ahead: 0, behind: 0 };
   const files: GitFileChange[] = [];
 
-  for (const line of stdout.split('\n')) {
+  const literal = stdout.includes(NUL);
+  const rows = stdout.split(literal ? NUL : '\n');
+  for (let index = 0; index < rows.length; index++) {
+    const line = rows[index];
     if (!line) continue;
     if (line.startsWith('## ')) {
       header = parseBranchHeader(line);
       continue;
     }
-    const file = parseGitFileChange(line);
+    const file = parseGitFileChange(line, literal);
     if (!file) continue;
+    if (literal && /[RC]/.test(file.index + file.worktree)) file.originalPath = rows[++index];
     files.push(file);
     if (file.untracked) {
       counts.untracked += 1;
@@ -350,58 +355,35 @@ function emptyGitState(cwd: string, error?: string): GitState {
   };
 }
 
-async function gitLog(target: Target, cwd: string, range?: string): Promise<GitCommit[]> {
-  const args = [
-    'log',
-    '-n',
-    String(COMMIT_LIMIT),
-    '--date=short',
-    `--pretty=format:%H%x00%h%x00%an%x00%ad%x00%s`,
-  ];
-  if (range) args.push(range);
-  const r = await runGit(target, cwd, args);
-  if (r.code !== 0) {
-    if (/does not have any commits yet|unknown revision|bad revision/i.test(r.stderr)) return [];
-    throw gitError('git log', r);
-  }
-  return parseGitCommits(r.stdout, !!range);
-}
+// One bounded target job. The shell streams Git's NUL-delimited records
+// directly, without command substitutions that would strip binary delimiters.
+const STATE_SCRIPT = [
+  'set -eu',
+  'export LC_ALL=C GIT_OPTIONAL_LOCKS=0',
+  'root=$(git -C "$1" rev-parse --show-toplevel) || exit 66',
+  'cd "$root"',
+  'sep() { printf "\\000\\000TMUXES\\000\\000"; }',
+  'printf "%s" "$root"; sep',
+  'git status --porcelain=v1 -z --branch --untracked-files=all; sep',
+  'git branch --list "--format=%(HEAD)%00%(refname:short)%00%(upstream:short)%00%(upstream:track)"; sep',
+  'git branch --remotes "--format=%(HEAD)%00%(refname:short)%00%(upstream:short)%00%(upstream:track)"; sep',
+  'git remote; sep',
+  'history() { git log -n ' + COMMIT_LIMIT + ' --date=short "--pretty=format:%H%x00%h%x00%an%x00%ad%x00%s" "$@"; }',
+  'if git rev-parse --verify HEAD >/dev/null 2>&1; then history; fi; sep',
+  'if git rev-parse --verify "@{upstream}" >/dev/null 2>&1; then history "HEAD..@{upstream}"; fi',
+].join('\n');
 
 async function buildGitState(target: Target, cwd: string): Promise<GitState> {
-  const root = await runGit(target, cwd, ['rev-parse', '--show-toplevel']);
-  if (root.code !== 0) {
-    return emptyGitState(cwd, firstLine(root.stderr) || 'not a git repository');
-  }
-
-  const repoRoot = firstLine(root.stdout);
-  const status = await runGit(target, repoRoot, ['status', '--porcelain=v1', '--branch']);
-  if (status.code !== 0) throw gitError('git status', status);
-
-  const localBranches = await runGit(target, repoRoot, [
-    'branch',
-    '--list',
-    '--format=%(HEAD)%00%(refname:short)%00%(upstream:short)%00%(upstream:track)',
-  ]);
-  if (localBranches.code !== 0) throw gitError('git branch', localBranches);
-
-  const remoteBranches = await runGit(target, repoRoot, [
-    'branch',
-    '--remotes',
-    '--format=%(HEAD)%00%(refname:short)%00%(upstream:short)%00%(upstream:track)',
-  ]);
-  if (remoteBranches.code !== 0) throw gitError('git branch --remotes', remoteBranches);
-
-  const remotes = await runGit(target, repoRoot, ['remote']);
-  if (remotes.code !== 0) throw gitError('git remote', remotes);
-
-  const parsed = parseGitStatus(status.stdout);
-  const branches = [
-    ...parseGitBranches(localBranches.stdout, false),
-    ...parseGitBranches(remoteBranches.stdout, true),
-  ];
-  const commits = await gitLog(target, repoRoot);
-  const remoteCommits = parsed.upstream ? await gitLog(target, repoRoot, 'HEAD..@{upstream}') : [];
-
+  const result = await runTargetCommand(target, opts => commandArgv(target,
+    ['sh', '-c', STATE_SCRIPT, 'tmuxes-git', cwd], opts), { timeoutMs: STATUS_TIMEOUT_MS });
+  if (result.code === 66) return emptyGitState(cwd, firstLine(result.stderr) || 'not a git repository');
+  if (result.code !== 0) throw gitError('git status', result);
+  const sections = result.stdout.split(NUL + NUL + 'TMUXES' + NUL + NUL);
+  if (sections.length !== 7) throw new TmuxError(502, 'Incomplete Git state');
+  const [repoRoot, status, local, remote, remotes, log, incoming] = sections;
+  const parsed = parseGitStatus(status);
+  const branches = [...parseGitBranches(local, false), ...parseGitBranches(remote, true)];
+  const commits = parseGitCommits(log, false), remoteCommits = parseGitCommits(incoming, true);
   return {
     available: true,
     cwd,
@@ -415,16 +397,20 @@ async function buildGitState(target: Target, cwd: string): Promise<GitState> {
     counts: parsed.counts,
     files: parsed.files,
     branches,
-    remotes: parseGitRemotes(remotes.stdout),
+    remotes: parseGitRemotes(remotes),
     commits,
     remoteCommits,
   };
 }
 
-async function requireGitState(target: Target, session: string): Promise<GitState> {
+export type GitBaseline = Pick<GitState, 'root' | 'branch'>;
+
+async function requireGitState(target: Target, session: string, expected?: GitBaseline): Promise<GitState> {
   const cwd = await getSessionCwd(target, session);
   const state = await buildGitState(target, cwd);
   if (!state.available) throw new TmuxError(400, state.error || 'not a git repository');
+  if (expected && (state.root !== expected.root || state.branch !== expected.branch))
+    throw new TmuxError(409, 'Repository or branch changed. Refresh Git before continuing.');
   return state;
 }
 
@@ -467,38 +453,38 @@ export async function getSessionGitState(target: Target, session: string): Promi
   return buildGitState(target, cwd);
 }
 
-export async function fetchSessionGit(target: Target, session: string): Promise<GitOperationResult> {
-  const state = await requireGitState(target, session);
+export async function fetchSessionGit(target: Target, session: string, expected?: GitBaseline): Promise<GitOperationResult> {
+  const state = await requireGitState(target, session, expected);
   const step = await runGitStep(target, state, 'fetch', ['fetch', '--prune']);
   return { ok: true, output: step.output, state: await buildGitState(target, state.cwd) };
 }
 
-export async function pullSessionGit(target: Target, session: string): Promise<GitOperationResult> {
-  const state = await requireGitState(target, session);
+export async function pullSessionGit(target: Target, session: string, expected?: GitBaseline): Promise<GitOperationResult> {
+  const state = await requireGitState(target, session, expected);
   requireUpstream(state, 'pull');
   const step = await runGitStep(target, state, 'pull', ['pull', '--ff-only']);
   return { ok: true, output: step.output, state: await buildGitState(target, state.cwd) };
 }
 
-export async function pushSessionGit(target: Target, session: string): Promise<GitOperationResult> {
-  const state = await requireGitState(target, session);
+export async function pushSessionGit(target: Target, session: string, expected?: GitBaseline): Promise<GitOperationResult> {
+  const state = await requireGitState(target, session, expected);
   requireUpstream(state, 'push');
   const step = await runGitStep(target, state, 'push', ['push']);
   return { ok: true, output: step.output, state: await buildGitState(target, state.cwd) };
 }
 
-export async function syncSessionGit(target: Target, session: string): Promise<GitOperationResult> {
-  const initial = await requireGitState(target, session);
+export async function syncSessionGit(target: Target, session: string, expected?: GitBaseline): Promise<GitOperationResult> {
+  const initial = await requireGitState(target, session, expected);
   requireUpstream(initial, 'sync');
 
   const steps: GitOperationStep[] = [];
   steps.push(await runGitStep(target, initial, 'fetch', ['fetch', '--prune']));
 
-  const afterFetch = await buildGitState(target, initial.cwd);
+  const afterFetch = await requireGitState(target, session, initial);
   requireUpstream(afterFetch, 'sync');
   steps.push(await runGitStep(target, afterFetch, 'pull', ['pull', '--ff-only']));
 
-  const afterPull = await buildGitState(target, initial.cwd);
+  const afterPull = await requireGitState(target, session, initial);
   if (afterPull.ahead > 0) {
     steps.push(await runGitStep(target, afterPull, 'push', ['push']));
   } else {
@@ -523,9 +509,10 @@ export async function checkoutSessionGit(
   target: Target,
   session: string,
   branch: string,
+  expected?: GitBaseline,
 ): Promise<GitOperationResult> {
   if (!isSafeBranchName(branch)) throw new TmuxError(400, 'invalid branch name');
-  const state = await requireGitState(target, session);
+  const state = await requireGitState(target, session, expected);
   const local = state.branches.find((b) => !b.remote && b.name === branch);
   const remote = state.branches.find((b) => b.remote && b.name === branch);
   if (!local && !remote) throw new TmuxError(400, 'unknown branch');
@@ -564,20 +551,21 @@ export async function getSessionGitDiff(
   staged: boolean,
 ): Promise<GitDiffResult> {
   const safePath = requireSafeRelativePath(path);
-  const state = await requireGitState(target, session);
-  const change = state.files.find((f) => f.path === safePath);
-  const args =
-    !staged && change?.untracked
-      ? ['diff', '--no-index', '--no-color', '--', '/dev/null', safePath]
-      : ['diff', '--no-ext-diff', '--no-color', 'HEAD', '--', safePath];
-  let r = await runGit(target, state.root ?? state.cwd, args);
-  if (r.code !== 0 && /ambiguous argument 'HEAD'|unknown revision/i.test(r.stderr)) {
-    const fallbackArgs = staged
-      ? ['diff', '--cached', '--no-ext-diff', '--no-color', '--', safePath]
-      : ['diff', '--no-ext-diff', '--no-color', '--', safePath];
-    r = await runGit(target, state.root ?? state.cwd, fallbackArgs);
+  const cwd = await getSessionCwd(target, session);
+  const root = await runGit(target, cwd, ['rev-parse', '--show-toplevel']);
+  if (root.code !== 0) throw gitError('git root', root);
+  const dir = firstLine(root.stdout);
+  const args = ['--literal-pathspecs', 'diff', '--no-ext-diff', '--no-color'];
+  if (staged) args.push('--cached');
+  let r = await runGit(target, dir, [...args, '--', safePath]);
+  if (!staged && !r.stdout && r.code === 0) {
+    const status = await runGit(target, dir, ['--literal-pathspecs', 'status', '--porcelain=v1', '-z', '--', safePath]);
+    if (status.stdout.startsWith('?? ')) {
+      r = await runGit(target, dir, [...args, '--no-index', '--', '/dev/null', safePath]);
+      if (r.code === 1) r.code = 0;
+    }
   }
-  if (r.code !== 0 && !(change?.untracked && r.code === 1)) throw gitError('git diff', r);
+  if (r.code !== 0) throw gitError('git diff', r);
   return { path: safePath, staged, diff: r.stdout || 'No diff available.' };
 }
 
@@ -587,8 +575,8 @@ export async function getSessionGitCommit(
   hash: string,
 ): Promise<GitCommitDetail> {
   const safeHash = requireHash(hash);
-  const state = await requireGitState(target, session);
-  const r = await runGit(target, state.root ?? state.cwd, [
+  const cwd = await getSessionCwd(target, session);
+  const r = await runGit(target, cwd, [
     'show',
     '--stat',
     '--patch',
@@ -617,16 +605,16 @@ export async function commitSessionGit(
   target: Target,
   session: string,
   message: string,
+  expected?: GitBaseline,
 ): Promise<GitOperationResult> {
   const safeMessage = requireCommitMessage(message);
-  const state = await requireGitState(target, session);
+  const state = await requireGitState(target, session, expected);
   if (!state.dirty) throw new TmuxError(400, 'working tree has no changes to commit');
   if (state.counts.conflicted > 0) throw new TmuxError(400, 'resolve conflicts before committing');
 
   const steps: GitOperationStep[] = [];
   steps.push(await runGitStep(target, state, 'add', ['add', '-A']));
-  const afterAdd = await buildGitState(target, state.cwd);
-  const commit = await runGit(target, afterAdd.root ?? afterAdd.cwd, ['commit', '-m', safeMessage], {
+  const commit = await runGit(target, state.root ?? state.cwd, ['commit', '-m', safeMessage], {
     action: true,
   });
   if (commit.code !== 0) throw gitError('git commit', commit);

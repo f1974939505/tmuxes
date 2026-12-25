@@ -51,7 +51,7 @@ remounts and are reused per target/session. The browser never auto-retries a
 terminal connection. These rules are mandatory in AGENTS.md. Validation uses
 mock SSH processes and isolated local tmux; no real cluster is contacted.
 
-The toolbar types `codex --no-daemon` directly into the existing pane shell.
+The toolbar types `codex` into the existing pane shell. The explicit `codex --no-daemon` compatibility path remains available.
 No Python launcher, capability probe, or observer installation is required to
 start Codex. The sidebar has no launch control. Optional native collection still
 uses Python. On Linux / WSL, direct hooks prove ownership by walking their
@@ -102,7 +102,7 @@ contract, not a live tmux TUI on a target cluster.
 
 `waitingOnApproval` cannot identify the reviewer. It therefore remains unknown
 rather than falsely announcing a human decision during automatic review.
-`waitingOnUserInput` can announce a decision. Shared-daemon pane binding is disabled; use explicit foreground launch. These limits mean native observation is not
+`waitingOnUserInput` can announce a decision. Shared-daemon binding requires the live foreground owner and a unique title-to-thread match. These limits mean native observation is not
 feature-equivalent to intercepting every TUI protocol message.
 
 Claude requires its background evidence fields to certify completion. Another

@@ -5,6 +5,9 @@ import { existsSync } from 'node:fs';
 import { log } from './logger.js';
 
 export type PtyProcess = Pick<pty.IPty, 'write' | 'resize' | 'kill' | 'onData' | 'onExit'> & {
+  pause?(): void;
+  resume?(): void;
+  writeConfirmed?(data: Buffer, applied: () => void): void;
   resizeOrdered?(cols: number, rows: number, applied: () => void): void;
 };
 type Request = { id: number; type: string; applied?: () => void; [key: string]: unknown };
@@ -58,6 +61,15 @@ export class IsolatedPty implements PtyProcess {
     this.events.on('exit', listener);
     return { dispose: () => { this.events.off('exit', listener); } };
   };
+  private flow(paused: boolean) {
+    if (this.child.connected && !this.closing)
+      this.child.send({ type: 'flow', paused }, error => { if (error) this.kill(); });
+  }
+  pause() { this.flow(true); }
+  resume() { this.flow(false); }
+  writeConfirmed(data: Buffer, applied: () => void): void {
+    this.enqueue('write', { data: data.toString('base64'), binary: true, bytes: data.length, applied });
+  }
   write(data: string | Buffer): void {
     this.enqueue('write', { data: Buffer.isBuffer(data) ? data.toString('base64') : data,
       binary: Buffer.isBuffer(data), bytes: Buffer.byteLength(data) });

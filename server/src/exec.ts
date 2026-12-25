@@ -15,6 +15,11 @@ export interface RunOptions {
   input?: string;
   /** Text-only bounded reads may avoid remote management scratch files. */
   memoryOnly?: boolean;
+  /** stdout already contains a bounded Base64 payload. */
+  encoded?: boolean;
+  priority?: 'control' | 'interactive' | 'normal' | 'bulk';
+  signal?: AbortSignal;
+  maxBytes?: number;
 }
 
 /**
@@ -28,7 +33,12 @@ export function runCommand(file: string, args: string[], opts: RunOptions = {}):
     const child = spawn(file, args, { shell: false });
     const outChunks: Buffer[] = [];
     const errChunks: Buffer[] = [];
-    let settled = false;
+    let settled = false, exceeded = false, total = 0;
+    const collect = (chunks: Buffer[], chunk: Buffer) => {
+      total += chunk.length;
+      if (total <= (opts.maxBytes ?? 16 * 1024 * 1024)) chunks.push(chunk);
+      else if (!exceeded) { exceeded = true; child.kill('SIGKILL'); }
+    };
 
     const timer = opts.timeoutMs
       ? setTimeout(() => {
@@ -36,8 +46,8 @@ export function runCommand(file: string, args: string[], opts: RunOptions = {}):
         }, opts.timeoutMs)
       : null;
 
-    child.stdout.on('data', (d: Buffer) => outChunks.push(d));
-    child.stderr.on('data', (d: Buffer) => errChunks.push(d));
+    child.stdout.on('data', (d: Buffer) => collect(outChunks, d));
+    child.stderr.on('data', (d: Buffer) => collect(errChunks, d));
 
     child.stdin.on('error', () => {
       /* ignore EPIPE if the child exits early */
@@ -48,6 +58,7 @@ export function runCommand(file: string, args: string[], opts: RunOptions = {}):
       if (settled) return;
       settled = true;
       if (timer) clearTimeout(timer);
+      if (exceeded) { resolve({ code: 1, signal, stdout: '', stderr: 'Output too large to display' }); return; }
       const stderr = Buffer.concat(errChunks).toString(encoding) + (extraErr ?? '');
       resolve({ code, signal, stdout: Buffer.concat(outChunks).toString(encoding), stderr });
     };

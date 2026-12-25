@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react';
+import { useLayoutEffect, useEffect, useRef, useState } from 'react';
 import { createTerminal, type TerminalHandle } from '../hooks/useTerminal';
 import { createTmuxSocket, type TmuxSocket } from '../hooks/useTmuxSocket';
 import { api, ApiError, linkedFile, terminalSocketUrl } from '../api';
@@ -9,6 +9,9 @@ import { TerminalClipboard } from './TerminalClipboard';
 import type { Terminal } from '@xterm/xterm';
 
 interface Props {
+  onMoved: (name: string, identity: string) => void;
+  canSwitch?: boolean;
+  identity?: string;
   targetId: string;
   targetKind: Target['kind'];
   targetLabel: string;
@@ -21,9 +24,8 @@ interface Props {
 
 const RESIZE_DEBOUNCE_MS = 80;
 
-/** Mounted with key={targetId/session}, so a selection change is a full
- *  remount — no stale terminal/socket state. */
-export function TerminalPanel({ targetId, targetKind, targetLabel, session, fontSize, onRead, onRender, onOpenFile }: Props) {
+const viewId = crypto.randomUUID();
+export function TerminalPanel({ onMoved, canSwitch, identity, targetId, targetKind, targetLabel, session, fontSize, onRead, onRender, onOpenFile }: Props) {
   const { t } = useI18n();
   const tRef = useRef(t);
   const hostRef = useRef<HTMLDivElement>(null);
@@ -31,6 +33,24 @@ export function TerminalPanel({ targetId, targetKind, targetLabel, session, font
   const socketRef = useRef<TmuxSocket | null>(null);
   const refitRef = useRef<() => void>(() => {});
   const [status, setStatus] = useState<ConnStatus>({ kind: 'connecting' });
+  const fallback = useRef(false);
+  const sessionKey = JSON.stringify([targetId, session, identity]);
+  const [dedicatedFor, setDedicatedFor] = useState<string | null>(null);
+  const reusable = canSwitch && dedicatedFor !== sessionKey;
+  const mountKey = reusable ? targetId : sessionKey;
+  const reconnecting = useRef<symbol | null>(null);
+  const viewSocket = useRef<TmuxSocket | null>(null);
+  useLayoutEffect(() => {
+    setDedicatedFor(key => key === sessionKey ? key : null);
+    fallback.current = false;
+    return () => { reconnecting.current = null; };
+  }, [sessionKey]);
+  const move = useRef(onMoved);
+  move.current = onMoved;
+  const requested = useRef(session);
+  const requestedIdentity = useRef(identity);
+  const desired = useRef(session);
+  desired.current = session;
   const [generation, setGeneration] = useState(0);
   const [startingAgent, setStartingAgent] = useState<LaunchAgent | null>(null);
   const [agentError, setAgentError] = useState<string | null>(null);
@@ -44,6 +64,8 @@ export function TerminalPanel({ targetId, targetKind, targetLabel, session, font
   }, [t]);
 
   useEffect(() => {
+    requested.current = session;
+    requestedIdentity.current = identity;
     const host = hostRef.current;
     if (!host) return;
 
@@ -55,8 +77,9 @@ export function TerminalPanel({ targetId, targetKind, targetLabel, session, font
       fileRequest?.abort(); fileRequest = new AbortController();
       const signal = fileRequest.signal;
       setFileError('');
-      void linkedFile({ targetId, session }, path, undefined, signal).then(file => {
-        if (!disposed && !signal.aborted) onOpenFileRef.current(file);
+      const origin = desired.current;
+      void linkedFile({ targetId, session: origin }, path, undefined, signal).then(file => {
+        if (!disposed && !signal.aborted && origin === desired.current) onOpenFileRef.current(file);
       }).catch(e => {
         if (!disposed && !signal.aborted) setFileError(`${tRef.current.failedOpenLinkedFile} ${e instanceof Error ? e.message : ''}`);
       });
@@ -70,7 +93,7 @@ export function TerminalPanel({ targetId, targetKind, targetLabel, session, font
     let pendingOutput = 0;
 
     const socket = createTmuxSocket(
-      terminalSocketUrl(targetId, session, initial.cols, initial.rows),
+      terminalSocketUrl(targetId, session, initial.cols, initial.rows, reusable ? viewId : undefined, identity),
       {
         onOpen: () => {
           /* wait for bytes before declaring connected */
@@ -82,8 +105,10 @@ export function TerminalPanel({ targetId, targetKind, targetLabel, session, font
             setStatus({ kind: 'error', message: tRef.current.terminalOutputOverflow });
             return;
           }
-          handle.term.write(bytes, () => { pendingOutput -= bytes.byteLength; });
-          setStatus((s) => (s.kind === 'connecting' || s.kind === 'ssh' ? { kind: 'connected' } : s));
+          handle.term.write(bytes, () => {
+            pendingOutput -= bytes.byteLength;
+            if (!disposed && reusable) socket.parsed(bytes.byteLength);
+          });
         },
         onControl: (msg) => {
           if (msg.type === 'restore') {
@@ -94,8 +119,23 @@ export function TerminalPanel({ targetId, targetKind, targetLabel, session, font
           } else if (msg.type === 'geometry') {
             handle.term.write('', () => { if (!disposed) handle.term.resize(msg.cols, msg.rows); });
           } else if (msg.type === 'ready') {
-            setStatus({ kind: 'connected' });
-            refitRef.current();
+            handle.term.write('', () => {
+              if (disposed || msg.session !== desired.current) return;
+              fallback.current = false;
+              setStatus({ kind: 'connected' });
+              if (document.hasFocus() && (document.activeElement === document.body ||
+                  document.activeElement?.closest('.session-row,.status-banner'))) handle.term.focus();
+              refitRef.current();
+            });
+          } else if (msg.type === 'moved') {
+            requested.current = msg.session;
+            requestedIdentity.current = msg.identity;
+            move.current(msg.session, msg.identity);
+          } else if (msg.type === 'switchFailed') {
+            fallback.current = msg.reason === 'dedicated';
+            setStatus({ kind: 'error', message: msg.reason === 'invalid' ? tRef.current.unsupportedSessionName
+              : msg.reason === 'unavailable' ? tRef.current.terminalControlUnavailable
+              : fallback.current ? tRef.current.terminalDedicated : tRef.current.sessionChanged });
           } else if (msg.type === 'ssh') {
             setStatus((s) => (s.kind === 'connecting' ? { kind: 'ssh', message: msg.message } : s));
           } else if (msg.type === 'error') {
@@ -126,6 +166,7 @@ export function TerminalPanel({ targetId, targetKind, targetLabel, session, font
     );
 
     socketRef.current = socket;
+    viewSocket.current = reusable ? socket : null;
     const dataSub = handle.term.onData((d) => socket.sendInput(d));
     const binarySub = handle.term.onBinary((d) => socket.sendBinaryInput(d));
     handle.term.focus();
@@ -182,8 +223,24 @@ export function TerminalPanel({ targetId, targetKind, targetLabel, session, font
       handle.dispose();
       handleRef.current = null;
       socketRef.current = null;
+      viewSocket.current = null;
     };
-  }, [targetId, targetKind, session, generation]);
+  }, [mountKey, targetKind, generation, reusable]);
+
+  useLayoutEffect(() => {
+    // Leaving a dedicated attachment mounts the shared view in the effect
+    // above. Never send a switch to the outgoing dedicated socket.
+    if (!reusable || !viewSocket.current || (requested.current === session && requestedIdentity.current === identity)) return;
+    requestedIdentity.current = identity;
+    requested.current = session;
+    handleRef.current?.term.clearSelection();
+    setStatus({ kind: 'connecting' });
+    setFileError(''); setAgentError(null);
+    if (!viewSocket.current.switchTo(session, identity)) {
+      setStatus({ kind: 'disconnected', message: tRef.current.disconnected });
+    }
+    refitRef.current();
+  }, [session, identity, reusable]);
 
   // Live-apply terminal font size without remounting (preserves scrollback).
   useEffect(() => {
@@ -208,42 +265,50 @@ export function TerminalPanel({ targetId, targetKind, targetLabel, session, font
   };
 
   const reconnect = async () => {
+    if (reconnecting.current) return;
+    const attempt = reconnecting.current = Symbol();
+    const dedicated = status.kind === 'error' && reusable && fallback.current;
     if (targetKind === 'ssh') {
       setStatus({ kind: 'connecting' });
       try {
         await api.connectTarget(targetId);
       } catch (e) {
+        if (reconnecting.current !== attempt) return;
+        reconnecting.current = null;
         setStatus({ kind: 'ssh', message: e instanceof Error ? e.message : t.sshInterrupted });
         return;
       }
     }
+    if (reconnecting.current !== attempt) return;
+    reconnecting.current = null;
+    if (dedicated) setDedicatedFor(sessionKey);
     setGeneration(g => g + 1);
   };
 
   return (
     <div className="panel">
-      <TerminalClipboard terminal={terminal} fontSize={fontSize} onRead={onRead} onRender={onRender} connected={status.kind === 'connected'}
+      <TerminalClipboard sessionKey={sessionKey} onRedraw={reusable ? () => socketRef.current?.redraw() : undefined} terminal={terminal} fontSize={fontSize} onRead={onRead} onRender={onRender} connected={status.kind === 'connected'}
         overlay={<StatusBanner status={status} onReconnect={reconnect} />}
         actions={targetKind !== 'winlocal' && (
         <>
           <button
-            disabled={startingAgent !== null}
+            disabled={status.kind !== 'connected' || startingAgent !== null}
             onClick={() => void launchAgent('claude')}
             title={t.runClaude}
           >
             claude
           </button>
           <button
-            disabled={startingAgent !== null}
+            disabled={status.kind !== 'connected' || startingAgent !== null}
             onClick={() => void launchAgent('codex')}
             title={t.runCodex}
           >
             codex
           </button>
-          <button disabled={startingAgent !== null} onClick={() => void launchAgent('opencode')} title={t.runOpenCode}>
+          <button disabled={status.kind !== 'connected' || startingAgent !== null} onClick={() => void launchAgent('opencode')} title={t.runOpenCode}>
             opencode
           </button>
-          <button disabled={startingAgent !== null} onClick={() => void launchAgent('hermes')} title={t.runHermes}>
+          <button disabled={status.kind !== 'connected' || startingAgent !== null} onClick={() => void launchAgent('hermes')} title={t.runHermes}>
             hermes
           </button>
           {agentError && <span className="agent-error" title={agentError}>!</span>}

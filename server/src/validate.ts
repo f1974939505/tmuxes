@@ -15,6 +15,13 @@ export function isValidSessionName(name: unknown): name is string {
   return typeof name === 'string' && SESSION_NAME_RE.test(name);
 }
 
+/** Existing tmux sessions may have been named outside tmuxes. Keep create
+ * and rename conservative, and address existing names only by exact match. */
+export function isExistingSessionName(name: unknown): name is string {
+  return typeof name === 'string' && name.trim() === name &&
+    /^[\p{L}\p{N}_ ()+-]{1,128}$/u.test(name);
+}
+
 export function isValidHost(host: unknown): host is string {
   return typeof host === 'string' && HOST_RE.test(host);
 }

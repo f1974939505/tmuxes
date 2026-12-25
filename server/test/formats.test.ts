@@ -89,6 +89,7 @@ describe('parseSessions', () => {
       '#{session_created}',
       '#{session_activity}',
       '#{@tmuxes_agent}',
+      'v2:#{pid}:#{session_id}:#{destroy-unattached}',
       '#{session_name}',
     ]);
   });

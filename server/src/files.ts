@@ -32,7 +32,7 @@ export interface SessionDirectory {
 const SESSION_DIRECTORY_SCRIPT = [
   'session=$1',
   'requested=$2',
-  'cwd=$(tmux display-message -p -t "$session" \'#{pane_current_path}\') || exit $?',
+  'cwd=$(tmux display-message -p -t "=$session:" \'#{pane_current_path}\') || exit $?',
   'if [ -z "$cwd" ]; then echo "empty session cwd" >&2; exit 70; fi',
   'root=$(realpath -- "$cwd") || exit $?',
   'if [ -z "$requested" ]; then requested=$cwd; fi',
@@ -131,7 +131,7 @@ async function run(t: Target, argv: string[]) {
 
 /** The working directory of a session's active pane (tmux #{pane_current_path}). */
 export async function getSessionCwd(t: Target, session: string): Promise<string> {
-  const r = await run(t, ['tmux', 'display-message', '-p', '-t', session, '#{pane_current_path}']);
+  const r = await run(t, ['tmux', 'display-message', '-p', '-t', '=' + session + ':', '#{pane_current_path}']);
   if (r.code !== 0) {
     if (/can't find|no server running|session not found/i.test(r.stderr)) {
       throw new TmuxError(404, `session "${session}" not found`);
@@ -294,32 +294,6 @@ export async function readFilePreview(t: Target, path: string): Promise<FilePrev
   const bytes = Buffer.from(r.stdout.replace(/\s/g, ''), 'base64');
   const slice = bytes.subarray(0, FILE_PREVIEW_CAP);
   return { path, content: slice.toString('utf8'), truncated: bytes.length > FILE_PREVIEW_CAP, binary: slice.includes(0) };
-}
-
-/** Overwrite a file ON THE TARGET with `content` (UTF-8). Local uses fs;
- *  wsl/ssh pipe the bytes into `tee -- <path>` over stdin (tee truncates). */
-export async function writeFile(t: Target, path: string, content: string): Promise<void> {
-  if (t.kind === 'local') {
-    try {
-      await fsp.writeFile(path, content, 'utf8');
-    } catch (e) {
-      throw fsError(e, path);
-    }
-    return;
-  }
-
-  // `tee` opens the file with O_TRUNC|O_CREAT, so shorter content can't leave a
-  // stale tail. Its stdout echo of the content is ignored.
-  const r = await runTargetCommand(t, (opts) => commandArgv(t, ['tee', '--', path], opts), {
-    timeoutMs: REMOTE_TIMEOUT_MS,
-    input: content,
-  });
-  if (r.code !== 0) {
-    if (/No such file|not found/i.test(r.stderr)) throw new TmuxError(404, 'directory not found');
-    if (/Is a directory/i.test(r.stderr)) throw new TmuxError(400, 'path is a directory');
-    if (/Permission denied/i.test(r.stderr)) throw new TmuxError(403, 'permission denied');
-    throw new TmuxError(502, r.stderr.trim().split('\n')[0] || 'cannot write file');
-  }
 }
 
 function fsError(e: unknown, path: string): TmuxError {

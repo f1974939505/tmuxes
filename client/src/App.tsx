@@ -19,7 +19,7 @@ function loadDock(): { layout: 'bottom' | 'right'; height: number; width: number
   } catch { return { layout: 'bottom', height: 300, width: 600 }; }
 }
 
-const fileKey = (file: OpenFile) => JSON.stringify([file.targetId, file.session, file.path]);
+const fileKey = (file: OpenFile) => JSON.stringify([file.targetId, file.identity ?? file.session, file.path]);
 
 export function App() {
   const { settings } = useSettings();
@@ -30,6 +30,10 @@ export function App() {
   const [selection, setSelection] = useState<Selection | null>(null);
   const [openFiles, setOpenFiles] = useState<OpenFile[]>([]);
   const [activeFileKey, setActiveFileKey] = useState<string | null>(null);
+  const [recentFiles, setRecentFiles] = useState<string[]>([]);
+  useEffect(() => {
+    if (activeFileKey) setRecentFiles(old => [activeFileKey, ...old.filter(key => key !== activeFileKey)].slice(0, 3));
+  }, [activeFileKey]);
   const [openText, setOpenText] = useState<OpenTextPreview | null>(null);
   const [nowMs, setNowMs] = useState(() => Date.now());
 
@@ -65,16 +69,24 @@ export function App() {
 
   // Reading follows the active session; file documents retain their original
   // source and mounted viewer state until the user explicitly closes them.
-  useEffect(() => {
+  const select = (next: Selection | null) => {
+    if (next?.targetId === selection?.targetId && next?.session === selection?.session && next?.identity === selection?.identity) return;
+    if (next?.identity && next.targetId === selection?.targetId && next.identity === selection.identity &&
+        next.session !== selection.session) {
+      setOpenFiles(files => files.map(f => f.targetId === next.targetId && f.identity === next.identity
+        ? { ...f, session: next.session } : f));
+    }
     setReadingOpen(false);
     setTab('file');
-  }, [selection?.targetId, selection?.session]);
+    setMaximized(false);
+    setSelection(next);
+  };
 
   // Tell the attention tracker which session is in view, so it acknowledges
   // (clears) that session's badge and won't alert the one you're watching.
   useEffect(() => {
     attention.setActive(selection?.targetId ?? null, selection?.session ?? null);
-  }, [attention, selection?.targetId, selection?.session]);
+  }, [attention.setActive, selection?.targetId, selection?.session]);
 
   // Tick for relative "created" times in the sidebar.
   useEffect(() => {
@@ -111,7 +123,12 @@ export function App() {
   const openViewer = openFiles.length > 0 || !!openText || readingOpen;
   const activeTab = tab === 'reading' && readingOpen ? 'reading' : openFiles.length || openText ? 'file' : 'reading';
 
+  const source = useRef(selection);
+  source.current = selection;
   const handleOpenFile = useCallback((file: OpenFile) => {
+    const current = source.current;
+    if (file.targetId === current?.targetId && file.session === current.session)
+      file = { ...file, identity: current.identity };
     setOpenText(null);
     const key = fileKey(file);
     setOpenFiles(files => files.some(item => fileKey(item) === key) ? files : [...files, file]);
@@ -139,7 +156,7 @@ export function App() {
         nowMs={nowMs}
         loadError={loadError}
         openFile={openFile}
-        select={setSelection}
+        select={select}
         onRefreshTargets={() => void loadTargets()}
         onOpenFile={handleOpenFile}
         onOpenText={handleOpenText}
@@ -149,7 +166,10 @@ export function App() {
         <div className="term-region">
           {selection && selectedTarget ? (
             <TerminalPanel
-              key={`${selection.targetId}/${selection.session}`}
+              key={selection.canSwitch ? selection.targetId : `${selection.targetId}/${selection.session}`}
+              onMoved={(session, identity) => select({ ...selection, session, identity })}
+              canSwitch={selection.canSwitch}
+              identity={selection.identity}
               targetId={selection.targetId}
               targetKind={selectedTarget.kind}
               targetLabel={selectedTarget.label}
@@ -191,7 +211,7 @@ export function App() {
                   {openText && <button role="tab" aria-selected={activeFileKey === null} onClick={() => setActiveFileKey(null)}>{openText.title}</button>}
                 </div>}
                 {openFiles.map(file => <div key={fileKey(file)} className={`file-preview${activeFileKey !== fileKey(file) ? ' dock-hidden' : ''}`}>
-                  <FileViewer file={file} active={activeTab === 'file' && activeFileKey === fileKey(file)} sourceLabel={`${targets.find(target => target.id === file.targetId)?.label ?? file.targetId} / ${file.session}`}
+                  <FileViewer file={file} warm={activeFileKey === fileKey(file) || recentFiles.includes(fileKey(file))} active={activeTab === 'file' && activeFileKey === fileKey(file)} sourceLabel={`${targets.find(target => target.id === file.targetId)?.label ?? file.targetId} / ${file.session}`}
                     onClose={() => closeFile(file)} onOpenFile={handleOpenFile} />
                 </div>)}
                 {openText && <div className={`file-preview${activeFileKey !== null ? ' dock-hidden' : ''}`}>

@@ -20,13 +20,13 @@ const isWindows = process.platform === 'win32';
 function expectConnectionSharing(argv: string[]): void {
   if (isWindows) {
     expect(argv).not.toContain('ControlMaster=auto');
-    expect(argv).not.toContain('ControlPersist=yes');
+    expect(argv).not.toContain('ControlPersist=5m');
     expect(argv.some((arg) => arg.startsWith('ControlPath='))).toBe(false);
     return;
   }
 
   expect(argv).toContain('ControlMaster=auto');
-  expect(argv).toContain('ControlPersist=yes');
+  expect(argv).toContain('ControlPersist=5m');
   expect(argv.some((arg) => arg.startsWith('ControlPath='))).toBe(true);
 }
 
@@ -63,7 +63,7 @@ describe('remoteTmux management (tty:false)', () => {
     const argv = remoteTmux(sshAlias, ['list-sessions'], { tty: false, multiplex: false });
     expect(argv).toContain('ControlMaster=no');
     expect(argv).not.toContain('ControlMaster=auto');
-    expect(argv).not.toContain('ControlPersist=yes');
+    expect(argv).not.toContain('ControlPersist=5m');
     expect(argv.some((arg) => arg.startsWith('ControlPath='))).toBe(false);
   });
 });
@@ -109,20 +109,26 @@ describe('wslTmux', () => {
 });
 
 describe('managementArgv / attachArgv', () => {
+  it('quotes an existing name on both SSH attachment paths', () => {
+    for (const token of [undefined, 'test-view']) {
+      const { args } = attachArgv(sshAlias, '项目 notes (2)', token);
+      expect(args.at(-1)).toBe("'=项目 notes (2)'");
+    }
+  });
   it('splits file and args for local', () => {
     expect(managementArgv(local, ['list-sessions'])).toEqual({ file: 'tmux', args: ['list-sessions'] });
   });
-  it('local attach uses new-session -A without -d', () => {
+  it('local attaches only to an existing exact session', () => {
     const { file, args } = attachArgv(local, 'work');
     expect(file).toBe('tmux');
-    expect(args).toEqual(['new-session', '-A', '-s', 'work']);
+    expect(args).toEqual(['attach-session', '-t', '=work']);
     expect(args).not.toContain('-d');
   });
   it('ssh attach goes through ssh -tt', () => {
     const { file, args } = attachArgv(sshAlias, 'work');
     expect(file).toBe('ssh');
     expect(args).toContain('-tt');
-    expect(args.slice(-4)).toEqual(['new-session', '-A', '-s', 'work']);
+    expect(args.slice(-3)).toEqual(['attach-session', '-t', '=work']);
   });
   it('wsl management goes through wsl.exe', () => {
     expect(managementArgv(wsl, ['list-sessions'])).toEqual({
@@ -134,7 +140,7 @@ describe('managementArgv / attachArgv', () => {
     const { file, args } = attachArgv(wsl, 'work');
     expect(file).toBe('wsl.exe');
     expect(args.slice(0, 5)).toEqual(['-d', 'Ubuntu', '--exec', 'env', 'TERM=xterm-256color']);
-    expect(args.slice(-4)).toEqual(['new-session', '-A', '-s', 'work']);
+    expect(args.slice(-3)).toEqual(['attach-session', '-t', '=work']);
   });
 });
 

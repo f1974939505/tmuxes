@@ -124,10 +124,10 @@ export const api = {
       `/api/targets/${encodeURIComponent(targetId)}/files?session=${encodeURIComponent(session)}&path=${encodeURIComponent(path)}`,
     );
   },
-  getSessionFiles(targetId: string, session: string, path?: string): Promise<SessionDirectory> {
+  getSessionFiles(targetId: string, session: string, path?: string, signal?: AbortSignal): Promise<SessionDirectory> {
     const qs = path === undefined ? '' : `?path=${encodeURIComponent(path)}`;
     return request(
-      `/api/targets/${encodeURIComponent(targetId)}/sessions/${encodeURIComponent(session)}/files${qs}`,
+      `/api/targets/${encodeURIComponent(targetId)}/sessions/${encodeURIComponent(session)}/files${qs}`, { signal },
     );
   },
   getGitState(targetId: string, session: string): Promise<GitState> {
@@ -135,34 +135,34 @@ export const api = {
       `/api/targets/${encodeURIComponent(targetId)}/sessions/${encodeURIComponent(session)}/git`,
     );
   },
-  gitFetch(targetId: string, session: string): Promise<GitOperationResult> {
+  gitFetch(targetId: string, session: string, expected: Pick<GitState, 'root' | 'branch'>): Promise<GitOperationResult> {
     return request(
       `/api/targets/${encodeURIComponent(targetId)}/sessions/${encodeURIComponent(session)}/git/fetch`,
-      { method: 'POST' },
+      { method: 'POST', body: JSON.stringify({ expected: { root: expected.root, branch: expected.branch } }) },
     );
   },
-  gitPull(targetId: string, session: string): Promise<GitOperationResult> {
+  gitPull(targetId: string, session: string, expected: Pick<GitState, 'root' | 'branch'>): Promise<GitOperationResult> {
     return request(
       `/api/targets/${encodeURIComponent(targetId)}/sessions/${encodeURIComponent(session)}/git/pull`,
-      { method: 'POST' },
+      { method: 'POST', body: JSON.stringify({ expected: { root: expected.root, branch: expected.branch } }) },
     );
   },
-  gitPush(targetId: string, session: string): Promise<GitOperationResult> {
+  gitPush(targetId: string, session: string, expected: Pick<GitState, 'root' | 'branch'>): Promise<GitOperationResult> {
     return request(
       `/api/targets/${encodeURIComponent(targetId)}/sessions/${encodeURIComponent(session)}/git/push`,
-      { method: 'POST' },
+      { method: 'POST', body: JSON.stringify({ expected: { root: expected.root, branch: expected.branch } }) },
     );
   },
-  gitSync(targetId: string, session: string): Promise<GitOperationResult> {
+  gitSync(targetId: string, session: string, expected: Pick<GitState, 'root' | 'branch'>): Promise<GitOperationResult> {
     return request(
       `/api/targets/${encodeURIComponent(targetId)}/sessions/${encodeURIComponent(session)}/git/sync`,
-      { method: 'POST' },
+      { method: 'POST', body: JSON.stringify({ expected: { root: expected.root, branch: expected.branch } }) },
     );
   },
-  gitCheckout(targetId: string, session: string, branch: string): Promise<GitOperationResult> {
+  gitCheckout(targetId: string, session: string, branch: string, expected: Pick<GitState, 'root' | 'branch'>): Promise<GitOperationResult> {
     return request(
       `/api/targets/${encodeURIComponent(targetId)}/sessions/${encodeURIComponent(session)}/git/checkout`,
-      { method: 'POST', body: JSON.stringify({ branch }) },
+      { method: 'POST', body: JSON.stringify({ expected: { root: expected.root, branch: expected.branch }, branch }) },
     );
   },
   getGitDiff(targetId: string, session: string, path: string, staged = false): Promise<GitDiffResult> {
@@ -176,10 +176,10 @@ export const api = {
       `/api/targets/${encodeURIComponent(targetId)}/sessions/${encodeURIComponent(session)}/git/commit/${encodeURIComponent(hash)}`,
     );
   },
-  gitCommit(targetId: string, session: string, message: string): Promise<GitOperationResult> {
+  gitCommit(targetId: string, session: string, message: string, expected: Pick<GitState, 'root' | 'branch'>): Promise<GitOperationResult> {
     return request(
       `/api/targets/${encodeURIComponent(targetId)}/sessions/${encodeURIComponent(session)}/git/commit`,
-      { method: 'POST', body: JSON.stringify({ message }) },
+      { method: 'POST', body: JSON.stringify({ expected: { root: expected.root, branch: expected.branch }, message }) },
     );
   },
   getFile(targetId: string, session: string, path: string): Promise<FilePreview> {
@@ -201,7 +201,7 @@ export const api = {
     if (!etag) throw new Error('File version missing; update the tmuxes server.');
     return { version: etag, preview: res.status !== 304 && mode === 'text' ? await res.json() as FilePreview : undefined };
   },
-  saveFile(targetId: string, session: string, path: string, content: string, version?: string | null): Promise<{ ok: true }> {
+  saveFile(targetId: string, session: string, path: string, content: string, version?: string | null): Promise<{ ok: true; version: string }> {
     return request(`/api/targets/${encodeURIComponent(targetId)}/file`, {
       method: 'PUT',
       headers: { 'Content-Type': 'application/json', ...(version ? { 'If-Match': version } : {}) },
@@ -242,7 +242,7 @@ export function fileContentUrl(targetId: string, session: string, path: string, 
 }
 
 /** Build the WebSocket URL for an interactive attach (same-origin). */
-export function terminalSocketUrl(targetId: string, session: string, cols: number, rows: number): string {
+export function terminalSocketUrl(targetId: string, session: string, cols: number, rows: number, view?: string, identity?: string): string {
   const proto = location.protocol === 'https:' ? 'wss' : 'ws';
   const params = new URLSearchParams({
     target: targetId,
@@ -250,5 +250,7 @@ export function terminalSocketUrl(targetId: string, session: string, cols: numbe
     cols: String(cols),
     rows: String(rows),
   });
+  if (view) params.set('view', view);
+  if (identity) params.set('identity', identity);
   return `${proto}://${location.host}/ws?${params.toString()}`;
 }

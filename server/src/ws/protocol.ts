@@ -5,12 +5,18 @@ export type SshState = 'hostkey' | 'authfail' | 'refused' | 'timeout';
 
 export type ClientControl =
   | { type: 'resize'; cols: number; rows: number; claim?: boolean }
+  | { type: 'switch'; session: string; seq: number; identity?: string }
+  | { type: 'redraw' }
+  | { type: 'parsed'; bytes: number }
   | { type: 'ping' };
 
 export type ServerControl =
   | { type: 'restore'; cols: number; rows: number; data: string }
   | { type: 'geometry'; cols: number; rows: number }
-  | { type: 'ready'; target: string; session: string }
+  | { type: 'ready'; target: string; session: string; seq?: number; clientPid?: number; serverPid?: number }
+  | { type: 'moved'; session: string; identity: string }
+  | { type: 'inputAck'; bytes: number }
+  | { type: 'switchFailed'; seq: number; reason: 'invalid' | 'changed' | 'dedicated' | 'unavailable'; message: string }
   | { type: 'ssh'; state: SshState; message: string }
   | { type: 'error'; message: string }
   | { type: 'exit'; code: number | null }

@@ -31,6 +31,7 @@ export function FileExplorer({ selection, openFile, enabled, pauseOnError, onOpe
   const [manualPath, setManualPath] = useState<string | null>(null);
   const [entries, setEntries] = useState<FileEntry[]>([]);
   const [error, setError] = useState<string | null>(null);
+  const request = useRef<AbortController | null>(null);
   const pollingPaused = useRef(false);
 
   const path = manualPath ?? cwd;
@@ -48,21 +49,24 @@ export function FileExplorer({ selection, openFile, enabled, pauseOnError, onOpe
   }, [targetId, session]);
 
   const tick = useCallback(async () => {
-    if (pollingPaused.current) return;
+    if (pollingPaused.current || document.hidden || request.current) return;
     if (!targetId || !session) return;
+    const controller = request.current = new AbortController();
     try {
       const { cwd: latest, entries } = await api.getSessionFiles(
         targetId,
         session,
-        manualPath ?? undefined,
+        manualPath ?? undefined, controller.signal,
       );
+      if (controller.signal.aborted) return;
       setCwd(latest);
-      setEntries(entries);
+      setEntries(old => entries.length === old.length && entries.every((e, i) => e.name === old[i].name && e.type === old[i].type) ? old : entries);
       setError(null);
     } catch (e) {
+      if (controller.signal.aborted) return;
       setError(e instanceof ApiError ? e.message : t.cannotListDirectory);
       if (pauseOnError) pollingPaused.current = true;
-    }
+    } finally { if (request.current === controller) request.current = null; }
   }, [targetId, session, manualPath, pauseOnError, t.cannotListDirectory]);
 
   const manualReconnect = useCallback(() => {
@@ -75,7 +79,18 @@ export function FileExplorer({ selection, openFile, enabled, pauseOnError, onOpe
     if (!targetId || !session || !enabled) return;
     void tick();
     const id = window.setInterval(() => void tick(), POLL_MS);
-    return () => window.clearInterval(id);
+    const visible = () => { if (!document.hidden) void tick(); };
+    const wake = (event: Event) => {
+      if ((event as CustomEvent).detail.targetId === targetId) manualReconnect();
+    };
+    document.addEventListener('visibilitychange', visible);
+    window.addEventListener('tmuxes:target-connected', wake);
+    return () => {
+      request.current?.abort(); request.current = null;
+      document.removeEventListener('visibilitychange', visible);
+      window.removeEventListener('tmuxes:target-connected', wake);
+      window.clearInterval(id);
+    };
   }, [targetId, session, enabled, tick]);
 
   if (!selection) {

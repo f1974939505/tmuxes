@@ -167,6 +167,22 @@ class ReadingTests(unittest.TestCase):
                     row([{"type": "text", "text": "summary"}], isCompactSummary=True)])
         self.assertEqual([m["markdown"] for m in self.page(kind="claude")["messages"]], ["answer"])
 
+    def test_fork_with_long_foreign_prefix_reads_only_bound_claude(self):
+        self.write([{"type": "assistant", "sessionId": "parent",
+                     "message": {"role": "assistant", "content": "private" * 55000}},
+                    {"type": "assistant", "sessionId": "sid",
+                     "message": {"role": "assistant", "content": "child"}}])
+        store = Path(self.tmp.name) / "store"
+        store.mkdir()
+        record = {"key": "key", "kind": "claude", "id": "sid", "since": 1,
+                  "binding": {"pane": "%1", "socket": "/socket", "pid": 12},
+                  "reading": {"transcript": str(self.path)}, "state": {"event": "Stop"}}
+        (store / "record.json").write_text(json.dumps(record))
+        with patch.object(native, "STORE", store), patch.object(native, "alive", return_value=True), \
+                patch.object(native, "command", side_effect=["%1|/socket|session", "%1"]):
+            data = reading.read("session")
+            self.assertEqual([m["markdown"] for m in data["messages"]], ["child"])
+
     def test_bound_active_pane_only_and_no_state_changes(self):
         self.write([{"type": "session_meta", "payload": {"id": "sid", "cli_version": "0.160.0"}}, codex("visible")])
         store = Path(self.tmp.name) / "store"
