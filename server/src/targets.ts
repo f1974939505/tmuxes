@@ -85,7 +85,7 @@ function parseEnvHosts(): Target[] {
   for (const part of env.split(',')) {
     const spec = parseHostSpec(part);
     if (!spec) {
-      log.warn(`ignoring invalid TMUXES_HOSTS entry: ${part.trim()}`);
+      log.warn('ignoring invalid TMUXES_HOSTS entry');
       continue;
     }
     const label = `${spec.user ? `${spec.user}@` : ''}${spec.host}${spec.port ? `:${spec.port}` : ''}`;

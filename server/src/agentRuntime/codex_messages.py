@@ -137,11 +137,13 @@ def page(client, thread, source, raw, direction):
     return result
 
 
-def read(session, pane, socket, identity, raw, direction):
+def read(session, pane, socket, identity, raw, direction, expected=None):
     empty = {"availability": "unavailable", "source": None, "messages": []}
     try:
         with contextlib.closing(shared.connect(identity["scope"], time.monotonic() + 2)) as client:
             tid = shared.resolve(identity, shared.loaded(client))
+            if expected and shared.native.key_for("codex", tid, [(socket, pane), identity]) != expected:
+                return empty
             thread = shared.thread_info(client, tid)
             source = reading.digest(json.dumps([socket, pane, identity, tid], sort_keys=True).encode())
             try:
@@ -162,7 +164,7 @@ def read(session, pane, socket, identity, raw, direction):
                     if (stat.st_dev, stat.st_ino) != (final.st_dev, final.st_ino) or final.st_size < stat.st_size:
                         return empty
             if (shared.resolve(identity, shared.loaded(client)) != tid
-                    or shared.active_pane(session) != (pane, socket, identity)):
+                    or (shared.active_pane(session, pane) if expected else shared.active_pane(session)) != (pane, socket, identity)):
                 return empty
             result["cwd"] = thread.get("cwd", "")
             return result

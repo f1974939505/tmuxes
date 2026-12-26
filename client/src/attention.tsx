@@ -10,6 +10,8 @@ import {
 } from 'react';
 import { useSettings } from './settings';
 import type { AttentionReason } from './types';
+import type { BriefTask } from './briefing';
+import { focusFilter, sessionKey as keyOf } from './taskAttention';
 
 /** Tracks sessions that need attention after an agent hook event and delivers
  *  the notification: a sidebar highlight, a short sound, and a flashing tab
@@ -26,8 +28,6 @@ interface AttentionApi {
 }
 
 const AttentionContext = createContext<AttentionApi | null>(null);
-
-const keyOf = (targetId: string, session: string) => `${targetId}\u0000${session}`;
 
 let audioCtx: AudioContext | null = null;
 function playPing(): void {
@@ -54,10 +54,14 @@ function playPing(): void {
   }
 }
 
-export function AttentionProvider({ children }: { children: ReactNode }) {
+export function AttentionProvider({ children, focus }: { children: ReactNode; focus?: BriefTask[] }) {
   const { settings } = useSettings();
   const [alerts, setAlerts] = useState<Record<string, AttentionReason>>({});
   const activeKey = useRef<string | null>(null);
+  const deliver = useMemo(() => focusFilter(focus), [focus]);
+  // Keep fire stable. Changing task filters must not restart target polling.
+  const delivery = useRef(deliver);
+  delivery.current = deliver;
   // Keep the latest sound preference readable inside async callbacks.
   const soundOn = useRef(settings.notifySound);
   soundOn.current = settings.notifySound;
@@ -69,7 +73,7 @@ export function AttentionProvider({ children }: { children: ReactNode }) {
     if (key === activeKey.current && !document.hidden) return;
 
     setAlerts((prev) => ({ ...prev, [key]: reason }));
-    if (soundOn.current) playPing();
+    if (soundOn.current && delivery.current(key, reason)) playPing();
   }, [settings.notifyAttention]);
 
   const clearAlert = useCallback<AttentionApi['clearAlert']>((targetId, session) => {
@@ -95,13 +99,16 @@ export function AttentionProvider({ children }: { children: ReactNode }) {
   }, []);
 
   const reasonFor = useCallback<AttentionApi['reasonFor']>(
-    (targetId, session) => alerts[keyOf(targetId, session)],
-    [alerts],
+    (targetId, session) => {
+      const key = keyOf(targetId, session);
+      return deliver(key, alerts[key]) ? alerts[key] : undefined;
+    },
+    [alerts, deliver],
   );
 
   // Flash the tab title while there are pending alerts and the tab is hidden.
+  const count = Object.entries(alerts).filter(([key, reason]) => deliver(key, reason)).length;
   useEffect(() => {
-    const count = Object.keys(alerts).length;
     const base = 'tmuxes';
     if (count === 0) {
       document.title = base;
@@ -141,7 +148,7 @@ export function AttentionProvider({ children }: { children: ReactNode }) {
       document.removeEventListener('visibilitychange', onVis);
       document.title = base;
     };
-  }, [alerts]);
+  }, [count]);
 
   const value = useMemo<AttentionApi>(
     () => ({ reasonFor, fire, clearAlert, setActive }),

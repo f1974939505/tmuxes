@@ -15,8 +15,16 @@ import { winShell } from './winshell/manager.js';
 import { openBrowser } from './openBrowser.js';
 import { stopPtyHosts } from './ptyProcess.js';
 import { disposeSshTargets } from './sshManagement.js';
+import { briefing } from './briefing/router.js';
+import { isolateBriefingSecrets } from './briefing/provider.js';
 
+isolateBriefingSecrets();
 const app = express();
+// Malformed credential payloads must not reach Express's default error page or log.
+app.use('/api/briefing', express.json({ limit: '96kb' }),
+  (_error: unknown, _req: express.Request, res: express.Response, _next: express.NextFunction) => {
+    res.set('Cache-Control', 'no-store').status(400).json({ error: 'invalid_settings' });
+  });
 app.use(express.json({ limit: '5mb' }));
 app.use('/api', apiRouter);
 
@@ -49,7 +57,8 @@ server.listen(config.port, config.host, () => {
   const url = `http://${config.host}:${config.port}`;
   log.info(`tmuxes listening on ${url}; pid=${process.pid}; log=${logPath}`);
   // Warm the target cache (discovers WSL distros on Windows) ahead of any WS.
-  void refreshTargets().catch((e) => log.warn(`initial target discovery failed: ${e}`));
+  void refreshTargets().catch((e) => log.warn(`initial target discovery failed: ${e}`))
+    .then(() => briefing.start()).catch(() => log.warn('Briefing unavailable'));
   // One-click launchers set TMUXES_OPEN=1 to pop the browser open.
   if (process.env.TMUXES_OPEN) openBrowser(url);
 });
@@ -69,6 +78,7 @@ function shutdown(signal: string): void {
   } catch {
     /* ignore */
   }
+  briefing.stop();
   disposeAll();
   disposeSshTargets();
   winShell.disposeAll();

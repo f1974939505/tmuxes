@@ -1,7 +1,7 @@
 {
   "name": "tmuxes",
-  "version": "0.2.0",
-  "description": "Web UI to run and supervise many CLI coding agents in tmux — local, SSH, and WSL.",
+  "version": "1.0.0",
+  "description": "Run Codex, Claude Code, OpenCode and Hermes in tmux. Track projects, review results and open terminals across local, SSH and WSL sessions in one browser tab.",
   "keywords": [
     "tmux",
     "terminal",
@@ -10,7 +10,12 @@
     "wsl",
     "web-terminal",
     "node-pty",
-    "cli-agents"
+    "cli-agents",
+    "codex",
+    "claude-code",
+    "opencode",
+    "hermes-agent",
+    "coding-agents"
   ],
   "license": "MIT",
   "author": "f1974939505 (https://github.com/f1974939505)",
@@ -51,6 +56,7 @@
     "@xterm/headless": "6.0.0",
     "express": "^5.2.1",
     "node-pty": "1.1.0",
+    "undici": "7.30.5",
     "ws": "^8.21.0"
   },
   "devDependencies": {

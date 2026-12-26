@@ -199,35 +199,42 @@ def page(stream, stat, source, kind, sid, raw="", direction="newer"):
             "after": cursor(stream, source, after, stat, skip), "limited": limited, "oversized": oversized}
 
 
-def read(session, raw="", direction="newer"):
-    from native import STORE, alive, command, observation_paths
+def latest_owner(socket, pane):
+    from native import STORE, alive, observation_paths
+    candidates = []
+    for path in observation_paths(STORE, [(socket, pane)]):
+        try:
+            record = json.loads(path.read_text())
+            bound = record.get("binding") or {}
+            if (record.get("kind") not in ("codex", "claude") or bound.get("pane") != pane
+                    or bound.get("socket") != socket or not alive(bound)):
+                continue
+            if record["kind"] == "codex" and bound.get("proof") not in ("foreground-codex-v1", "foreground-direct-v1"):
+                continue
+            candidates.append(record)
+        except (OSError, ValueError, TypeError, AttributeError):
+            continue
+    return max(candidates, key=lambda r: r["since"]) if candidates else {}
+
+
+def read(session, raw="", direction="newer", expected=None, pane_id=None):
+    from native import alive, command
     import codex_shared
     empty = {"availability": "unavailable", "source": None, "messages": []}
     if (session != session.strip() or not re.fullmatch(r"[\w ()+-]{1,128}", session)
             or direction not in ("newer", "older")):
         return empty
     try:
-        pane, socket, owner = codex_shared.active_pane(session)
+        pane, socket, owner = (codex_shared.active_pane(session, pane_id) if expected
+                               else codex_shared.active_pane(session))
         if owner:
             import codex_messages
-            return codex_messages.read(session, pane, socket, owner, raw, direction)
-        candidates = []
-        paths = observation_paths(STORE, [(socket, pane)])
-        for path in paths:
-            try:
-                record = json.loads(path.read_text())
-                bound = record.get("binding", {})
-                if (record.get("kind") not in ("codex", "claude") or bound.get("pane") != pane
-                        or bound.get("socket") != socket or not alive(bound)):
-                    continue
-                if record["kind"] == "codex" and bound.get("proof") not in ("foreground-codex-v1", "foreground-direct-v1"):
-                    continue
-                candidates.append(record)
-            except (OSError, ValueError, TypeError):
-                continue
-        if not candidates:
+            return codex_messages.read(session, pane, socket, owner, raw, direction, expected)
+        record = latest_owner(socket, pane)
+        if not record:
             return empty
-        record = max(candidates, key=lambda r: r["since"])
+        if expected and record["key"] != expected:
+            return empty
         if record.get("state", {}).get("event") == "SessionEnd":
             return empty
         reading = record.get("reading", {})
@@ -280,20 +287,18 @@ def read(session, raw="", direction="newer"):
             if (final.st_size < stat.st_size or (final.st_size == stat.st_size and final.st_mtime_ns != stat.st_mtime_ns)
                     or (current_file.st_dev, current_file.st_ino) != (stat.st_dev, stat.st_ino)):
                 return empty
-            if not alive(record["binding"]) or command(["tmux", "display-message", "-p", "-t", "=" + session + ":", "#{pane_id}"]) != pane:
+            if not alive(record["binding"]):
+                return empty
+            if expected:
+                if codex_shared.active_pane(session, pane_id) != (pane, socket, None):
+                    return empty
+            elif command(["tmux", "display-message", "-p", "-t", "=" + session + ":", "#{pane_id}"]) != pane:
                 return empty
             # /new or /resume can replace the record without changing the TUI
             # process or pane. Recheck the current owner before releasing text.
-            latest = []
-            for candidate in observation_paths(STORE, [(socket, pane)]):
-                try:
-                    item = json.loads(candidate.read_text())
-                    if item.get("binding") == record["binding"]:
-                        latest.append(item)
-                except (OSError, ValueError, TypeError):
-                    continue
-            owner = max(latest, key=lambda r: r["since"]) if latest else {}
-            if (owner.get("key") != record["key"] or owner.get("since") != record["since"]
+            owner = latest_owner(socket, pane)
+            if (owner.get("binding") != record["binding"] or owner.get("key") != record["key"]
+                    or owner.get("since") != record["since"]
                     or owner.get("reading", {}) != record.get("reading", {})
                     or owner.get("state", {}).get("event") == "SessionEnd"):
                 return empty
@@ -301,3 +306,27 @@ def read(session, raw="", direction="newer"):
             return result
     except (OSError, ValueError, TypeError, KeyError, subprocess.SubprocessError):
         return empty
+
+
+def brief(session, pane, key, cursor):
+    """Private collector command. Never send paths or tool output to the host."""
+    empty = {"availability": "unavailable"}
+    if not re.fullmatch(r"[0-9a-f]{64}", key) or not re.fullmatch(r"%[0-9]+", pane):
+        return empty
+    result = read(session, cursor, "newer", key, pane)
+    if result.get("availability") != "ready":
+        return empty
+    remaining, messages = 6000, []
+    for row in reversed(result["messages"][-12:]):
+        text = row["markdown"]
+        if len(text) > remaining:
+            left = (remaining - 3) // 2
+            text = text[:left] + "\n…\n" + text[-(remaining - 3 - left):]
+        messages.append({"role": row["role"], "markdown": text})
+        remaining -= len(text)
+        if remaining < 80:
+            break
+    last = result["messages"][-1] if messages else None
+    stamp = digest(json.dumps([last["id"], last["markdown"]]).encode()) if last else None
+    return {"key": key, "messages": messages[::-1], "after": result.get("after"), "stamp": stamp,
+            "reset": bool(result.get("reset")), "availability": "ready"}

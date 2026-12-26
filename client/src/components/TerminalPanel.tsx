@@ -11,6 +11,7 @@ import type { Terminal } from '@xterm/xterm';
 interface Props {
   onMoved: (name: string, identity: string) => void;
   canSwitch?: boolean;
+  openRequest: number;
   identity?: string;
   targetId: string;
   targetKind: Target['kind'];
@@ -25,7 +26,7 @@ interface Props {
 const RESIZE_DEBOUNCE_MS = 80;
 
 const viewId = crypto.randomUUID();
-export function TerminalPanel({ onMoved, canSwitch, identity, targetId, targetKind, targetLabel, session, fontSize, onRead, onRender, onOpenFile }: Props) {
+export function TerminalPanel({ onMoved, canSwitch, openRequest, identity, targetId, targetKind, targetLabel, session, fontSize, onRead, onRender, onOpenFile }: Props) {
   const { t } = useI18n();
   const tRef = useRef(t);
   const hostRef = useRef<HTMLDivElement>(null);
@@ -124,7 +125,7 @@ export function TerminalPanel({ onMoved, canSwitch, identity, targetId, targetKi
               fallback.current = false;
               setStatus({ kind: 'connected' });
               if (document.hasFocus() && (document.activeElement === document.body ||
-                  document.activeElement?.closest('.session-row,.status-banner'))) handle.term.focus();
+                  document.activeElement?.closest('.session-row,.status-banner,.task-link,.task-member-link'))) handle.term.focus();
               refitRef.current();
             });
           } else if (msg.type === 'moved') {
@@ -241,6 +242,12 @@ export function TerminalPanel({ onMoved, canSwitch, identity, targetId, targetKi
     }
     refitRef.current();
   }, [session, identity, reusable]);
+
+  // A task link may return to the already attached view. There is no new
+  // socket "ready" event in that case. Board polls must never steal focus.
+  useLayoutEffect(() => {
+    if (openRequest && document.hasFocus()) handleRef.current?.term.focus();
+  }, [openRequest]);
 
   // Live-apply terminal font size without remounting (preserves scrollback).
   useEffect(() => {

@@ -4,6 +4,13 @@
 
 [Current features and latest source changes](./README.en.md#-changelog). Entries below describe their original versions; use the README for current connection, safety and integration behavior.
 
+### 0.2.0 (2026-12-13)
+
+- Switching sessions on supported Linux and WSL targets reuses the current terminal. Fast switches keep input tied to the confirmed session. Added native redraw, paced paste and more reliable screen restoration.
+- Fixed delayed pastes reaching a different session, switches stalling on unsupported names and dedicated mode persisting across sessions.
+- File saves use a temporary file and version checks. Git separates staged and unstaged changes and checks the displayed repository before applying actions.
+- Long PDFs render only the nearby pages. Agent reading recognizes Claude Code forks with long parent histories. Update the target integration once to use the new collector.
+
 ### 0.1.32 (2026-12-12)
 
 - The toolbar runs `codex`. Update each target's integration to follow the current conversation across `/new`, `/resume` and `/fork`.

@@ -34,9 +34,12 @@ def panes():
     return result
 
 
-def active_pane(session):
-    parts = native.command(["tmux", "display-message", "-p", "-t", "=" + session + ":", PANE_FIELDS]).split("|", 4)
-    if len(parts) < 3 or parts[2] != session:
+def active_pane(session, expected=None):
+    # Briefings can inspect a specific observed pane without selecting it.
+    if expected is not None and not re.fullmatch(r"%[0-9]+", expected):
+        raise ValueError("Invalid pane")
+    parts = native.command(["tmux", "display-message", "-p", "-t", expected or "=" + session + ":", PANE_FIELDS]).split("|", 4)
+    if len(parts) < 3 or parts[2] != session or (expected is not None and parts[0] != expected):
         raise ValueError("Session changed")
     return parts[0], parts[1], owner(*parts[3:]) if len(parts) == 5 else None
 

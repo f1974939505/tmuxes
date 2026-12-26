@@ -38,6 +38,8 @@ import { runTargetCommand } from '../targetCommand.js';
 import { connectSshTarget, sshTargetStatus } from '../sshManagement.js';
 import { saveText, scopedMetadata, serveFileContent, serveFilePreview } from '../fileContent.js';
 import { readAgentMessages } from '../agentMessages.js';
+import { briefing, briefingRouter } from '../briefing/router.js';
+import { snapshotRows } from '../briefing/sources.js';
 
 /** Cap on a saved file's size (matches the editor's text-only use). */
 const MAX_WRITE_BYTES = 5_000_000;
@@ -99,6 +101,7 @@ async function previewSource(target: Target, req: Request) {
 }
 
 export const apiRouter = Router();
+apiRouter.use('/briefing', briefingRouter(briefing));
 
 // Invalidate after mutations too: a concurrent GET may have repopulated the
 // cache while a create/rename/install operation was still running.
@@ -146,6 +149,8 @@ apiRouter.get(
   wrap(async (req, res) => {
     const target = requireTarget(req);
     const data = target.kind === 'winlocal' ? { sessions: winShell.list(), observers: [] } : await listSessionSnapshot(target);
+    // The session tree can see a short turn between two workbench polls.
+    if (target.kind !== 'winlocal') briefing.observe(target, snapshotRows(target, data));
     res.json({ ...data, sessions: annotate(target.id, data.sessions) });
   }),
 );

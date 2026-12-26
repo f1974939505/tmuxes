@@ -1,0 +1,27 @@
+.focus-mode-toggle, .task-actions, .task-actions button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+}
+.task-actions { flex-wrap: wrap; justify-content: flex-end; }
+.task-actions button, .focus-mode-toggle, .task-action-menu button {
+  white-space: nowrap;
+  min-height: 28px;
+  color: var(--fg);
+  font-size: 12px;
+  padding: 4px 8px;
+}
+.task-actions button { background: transparent; }
+.task-actions.compact { gap: 4px; }
+.task-actions.compact button { padding: 3px 6px; }
+.task-actions .task-focus-action { padding: 4px; width: 28px; color: var(--fg-dim); }
+.task-actions .task-focus-action[aria-pressed=true] { color: var(--yellow); background: #e0af6812; border-color:#e0af6844; }
+.task-actions .task-action-complete { color: var(--green); }
+.task-action-menu { position: fixed; inset: auto; margin: 0; padding: 5px; width: 160px;
+  background: var(--bg-alt); border: 1px solid #444c66; border-radius: 8px; box-shadow: 0 4px 18px #0008; }
+.task-action-menu button { width: 100%; text-align: left; color: var(--fg); border-color: transparent; background: transparent; }
+.task-action-menu button:hover { background: var(--panel); }
+.task-actions small { color: var(--red); }
+.focus-mode-toggle[aria-pressed=true] { background: #233452; border-color: #476290; color:var(--accent); }
+.focus-mode-toggle .deferred-count { padding: 0 5px; border-radius: 10px; background: #7aa2f71a; font-variant-numeric: tabular-nums; }

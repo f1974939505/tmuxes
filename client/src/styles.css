@@ -129,6 +129,18 @@ textarea:focus {
   margin: 0;
   letter-spacing: 0.5px;
 }
+.sidebar-header .home-link { letter-spacing: inherit; background: none; border: none; padding: 0; }
+.home-link:hover { color: var(--accent); }
+.sidebar-overview {
+  margin: 7px 8px 1px; padding: 7px 9px; text-align: left;
+  display: grid; grid-template-columns: 1fr auto auto; align-items: center; gap: 4px 10px;
+  background: transparent; font-size: .92em; flex: none;
+}
+.sidebar-overview[aria-pressed="true"] { background: var(--panel); color: var(--accent); border-color: #445a8e; }
+.overview-count, .sidebar-overview small { color: var(--fg-dim); font-size: .9em; }
+.overview-needs { color: var(--yellow); font-size: .9em; }
+.sidebar-overview small { grid-column: 1 / -1; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.workspace:has(> .briefing) > :is(.term-region, .viewer-slot, .hdivider) { visibility: hidden; }
 .sidebar-top {
   height: 100%;
   overflow-y: auto;

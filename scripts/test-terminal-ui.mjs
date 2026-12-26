@@ -61,6 +61,7 @@ try {
     ready(0);
   });
   await page.goto('http://127.0.0.1:' + server.address().port);
+  await page.locator('#nav-sessions').click();
   await page.locator('.target-head').click();
   const row = name => page.locator('.session-row').filter({ has: page.getByText(name, { exact: true }) });
   const select = async name => {

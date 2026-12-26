@@ -2,13 +2,16 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import { api, ApiError } from './api';
 import type { OpenFile, OpenTextPreview, Selection, Target } from './types';
 import { useSettings } from './settings';
-import { useAttention } from './attention';
+import { AttentionProvider, useAttention } from './attention';
 import { useI18n } from './i18n';
 import { Sidebar } from './components/Sidebar';
 import { TerminalPanel } from './components/TerminalPanel';
 import { FileViewer } from './components/FileViewer';
 import { TextViewer } from './components/TextViewer';
 import { AgentReader } from './components/AgentReader';
+import { Briefing } from './components/Briefing';
+import { TaskBar } from './components/TaskBar';
+import { canOpen, selectedTask, useBriefing, type BriefMember } from './briefing';
 
 function loadDock(): { layout: 'bottom' | 'right'; height: number; width: number } {
   try {
@@ -22,12 +25,21 @@ function loadDock(): { layout: 'bottom' | 'right'; height: number; width: number
 const fileKey = (file: OpenFile) => JSON.stringify([file.targetId, file.identity ?? file.session, file.path]);
 
 export function App() {
+  const briefing = useBriefing();
+  return <AttentionProvider focus={briefing.focusMode ? briefing.board?.tasks : undefined}>
+    <Workspace briefing={briefing} />
+  </AttentionProvider>;
+}
+
+function Workspace({ briefing }: { briefing: ReturnType<typeof useBriefing> }) {
   const { settings } = useSettings();
   const { t } = useI18n();
   const attention = useAttention();
+  const [overview, setOverview] = useState(true);
   const [targets, setTargets] = useState<Target[]>([]);
   const [loadError, setLoadError] = useState<string | null>(null);
   const [selection, setSelection] = useState<Selection | null>(null);
+  const [openRequest, setOpenRequest] = useState(0);
   const [openFiles, setOpenFiles] = useState<OpenFile[]>([]);
   const [activeFileKey, setActiveFileKey] = useState<string | null>(null);
   const [recentFiles, setRecentFiles] = useState<string[]>([]);
@@ -69,7 +81,8 @@ export function App() {
 
   // Reading follows the active session; file documents retain their original
   // source and mounted viewer state until the user explicitly closes them.
-  const select = (next: Selection | null) => {
+  const select = (next: Selection | null, keepOverview = false) => {
+    if (!keepOverview) setOverview(!next);
     if (next?.targetId === selection?.targetId && next?.session === selection?.session && next?.identity === selection?.identity) return;
     if (next?.identity && next.targetId === selection?.targetId && next.identity === selection.identity &&
         next.session !== selection.session) {
@@ -82,11 +95,19 @@ export function App() {
     setSelection(next);
   };
 
+  const openMember = (member: BriefMember) => {
+    if (briefing.error || !canOpen(member, briefing.board?.targets.find(t => t.id === member.targetId))) return;
+    setMaximized(false);
+    setOpenRequest(n => n + 1);
+    select({ targetId: member.targetId, session: member.session, identity: member.identity, canSwitch: member.canSwitch });
+  };
+  const currentTask = selectedTask(briefing.board?.tasks ?? [], selection);
+
   // Tell the attention tracker which session is in view, so it acknowledges
   // (clears) that session's badge and won't alert the one you're watching.
   useEffect(() => {
-    attention.setActive(selection?.targetId ?? null, selection?.session ?? null);
-  }, [attention.setActive, selection?.targetId, selection?.session]);
+    attention.setActive(overview ? null : selection?.targetId ?? null, overview ? null : selection?.session ?? null);
+  }, [attention.setActive, selection?.targetId, selection?.session, overview]);
 
   // Tick for relative "created" times in the sidebar.
   useEffect(() => {
@@ -126,6 +147,7 @@ export function App() {
   const source = useRef(selection);
   source.current = selection;
   const handleOpenFile = useCallback((file: OpenFile) => {
+    setOverview(false);
     const current = source.current;
     if (file.targetId === current?.targetId && file.session === current.session)
       file = { ...file, identity: current.identity };
@@ -137,6 +159,7 @@ export function App() {
   }, []);
 
   const handleOpenText = (preview: OpenTextPreview) => {
+    setOverview(false);
     setActiveFileKey(null);
     setOpenText(preview);
     setTab('file');
@@ -151,6 +174,13 @@ export function App() {
   return (
     <div className="app">
       <Sidebar
+        board={briefing.board}
+        briefing={briefing}
+        overview={overview}
+        globalOverview={overview && briefing.page === 'overview'}
+        onSelect={openMember}
+        showOverview={() => { briefing.setPage('workbench'); setOverview(true); }}
+        showAll={() => { briefing.setPage('overview'); setOverview(true); }}
         targets={targets}
         selection={selection}
         nowMs={nowMs}
@@ -163,12 +193,17 @@ export function App() {
       />
 
       <div ref={workspace} className={`workspace dock-${layout}`}>
-        <div className="term-region">
+        {overview && <Briefing briefing={briefing}
+          onClose={selection || openViewer ? () => setOverview(false) : undefined}
+          onSelect={openMember} />}
+        <div className="term-region" inert={overview}>
+          {currentTask && <TaskBar key={currentTask.id} task={currentTask} briefing={briefing} />}
           {selection && selectedTarget ? (
             <TerminalPanel
               key={selection.canSwitch ? selection.targetId : `${selection.targetId}/${selection.session}`}
-              onMoved={(session, identity) => select({ ...selection, session, identity })}
+              onMoved={(session, identity) => select({ ...selection, session, identity }, true)}
               canSwitch={selection.canSwitch}
+              openRequest={openRequest}
               identity={selection.identity}
               targetId={selection.targetId}
               targetKind={selectedTarget.kind}
@@ -192,7 +227,7 @@ export function App() {
         {openViewer && (
           <>
             <div className="hdivider" onMouseDown={onViewerDividerDown} title={t.dragResize} />
-            <div className="viewer-slot" style={layout === 'right' ? { width: dock.width } : { height: dock.height }}>
+            <div className="viewer-slot" inert={overview} style={layout === 'right' ? { width: dock.width } : { height: dock.height }}>
             <div className={`viewer-region preview-dock${maximized ? ' maximized' : ''}`}>
               <div className="dock-toolbar">
                 {(openFiles.length > 0 || openText) && <button aria-pressed={activeTab === 'file'} onClick={() => setTab('file')}>{t.fileViewer}</button>}
@@ -219,7 +254,7 @@ export function App() {
                 </div>}
               </div>
               {readingOpen && selection && <div className={`dock-content${activeTab !== 'reading' ? ' dock-hidden' : ''}`}>
-                <AgentReader key={`${selection.targetId}/${selection.session}`} selection={selection} active={activeTab === 'reading'} onOpenFile={handleOpenFile} />
+                <AgentReader key={`${selection.targetId}/${selection.session}`} selection={selection} active={!overview && activeTab === 'reading'} onOpenFile={handleOpenFile} />
               </div>}
             </div>
             </div>

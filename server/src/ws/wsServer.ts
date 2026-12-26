@@ -132,7 +132,7 @@ export function attachWebSocket(server: HttpServer): void {
 
     // The WS upgrade bypasses Express middleware — enforce Origin here.
     if (!config.isAllowedOrigin(req.headers.origin)) {
-      log.warn(`rejected WS upgrade from disallowed origin: ${req.headers.origin}`);
+      log.warn('rejected WS upgrade from disallowed origin');
       reject(socket, 403, 'Forbidden');
       return;
     }

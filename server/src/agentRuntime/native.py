@@ -286,7 +286,8 @@ def report(kind, payload):
                 record.pop("binding", None)
         event = payload.get("hook_event_name")
         # Reading stores only source metadata. Conversation content remains in
-        # the agent's own transcript and is fetched only by an open reader.
+        # the agent's own transcript. Only a reader or an opted-in briefing
+        # can request verified messages.
         child_hook = kind == "codex" and event in ("SubagentStart", "SubagentStop")
         if bound and not child_hook and isinstance(payload.get("transcript_path"), str):
             record["reading"] = {"transcript": payload["transcript_path"],
@@ -664,6 +665,10 @@ def bind_record(key, session):
 
 
 def main():
+    if len(sys.argv) == 6 and sys.argv[1] == "brief":
+        import reading
+        print(json.dumps(reading.brief(*sys.argv[2:]), ensure_ascii=False))
+        return
     if len(sys.argv) == 5 and sys.argv[1] == "messages":
         import reading
         print(json.dumps(reading.read(sys.argv[2], sys.argv[3], sys.argv[4]), ensure_ascii=False))
