@@ -4,6 +4,16 @@
 
 [Current features and latest source changes](./README.en.md#-changelog). Entries below describe their original versions; use the README for current connection, safety and integration behavior.
 
+### 1.0.0 (2026-12-26)
+
+- Added the Workbench, All projects and a terminal task bar. Switch between Tasks and Sessions in the sidebar. Detected agent work is grouped by sidebar folder or working directory.
+- Star up to three projects. Focus mode holds other completion alerts while decisions and errors still come through. Review finished turns, keep tasks open, set them aside or reopen them.
+- Automatic summaries run only when a turn finishes or moves into the background. Decisions and errors only raise alerts.
+- Added per-call costs, a running total, local billing reset and custom prices. Reasoning effort defaults to `medium`.
+- Configure provider presets, custom API URLs, a local proxy and keys, fetch models and test the connection in Briefing settings.
+- Recheck pane and agent ownership before and after reads to keep late answers from a previous process out of the current task.
+- Invalid SSH host entries and rejected WebSocket origins are omitted from diagnostic logs.
+
 ### 0.2.0 (2026-12-13)
 
 - Switching sessions on supported Linux and WSL targets reuses the current terminal. Fast switches keep input tied to the confirmed session. Added native redraw, paced paste and more reliable screen restoration.

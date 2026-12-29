@@ -28,6 +28,9 @@ try {
   const page = await browser.newPage();
   page.setDefaultTimeout(5000);
   const opened = [], switched = [], input = [], errors = [];
+  const signals = [];
+  let currentSocket, ticket;
+  const resumed = [];
   page.on('pageerror', error => errors.push(error.message));
   await page.addInitScript(() => {
     Object.defineProperty(navigator, 'clipboard', { value: {
@@ -35,12 +38,16 @@ try {
     } });
   });
   await page.routeWebSocket('**/ws?*', socket => {
+    currentSocket = socket;
     const query = new URL(socket.url()).searchParams;
     let current = query.get('session');
     const view = query.get('view');
     opened.push({ view, session: current });
     const send = data => socket.send(JSON.stringify(data));
-    const ready = seq => send({ type: 'ready', target: 'fixture', session: current, seq });
+    const ready = seq => {
+      ticket = crypto.randomUUID();
+      send({ type:'ready', target:'fixture', session:current, seq, identity:'77:$' + names.indexOf(current), displayTicket:ticket });
+    };
     socket.onMessage(frame => {
       if (typeof frame !== 'string') {
         input.push([current, frame.toString()]);
@@ -48,6 +55,7 @@ try {
         return;
       }
       const msg = JSON.parse(frame);
+      if (['visibility','parsed','restored'].includes(msg.type)) signals.push(msg);
       if (msg.type !== 'switch') return;
       switched.push({ view, session: msg.session });
       if (msg.session === 'dedicated') {
@@ -59,6 +67,25 @@ try {
     });
     send({ type: 'restore', cols: 100, rows: 30, data: '' });
     ready(0);
+  });
+  await page.routeWebSocket('**/ws/resume?*', socket => {
+    currentSocket = socket;
+    const query = new URL(socket.url()).searchParams;
+    let first = true;
+    socket.onMessage(frame => {
+      if (first) {
+        first = false;
+        resumed.push({valid:frame===ticket && !socket.url().includes(ticket), session:query.get('session'),
+          identity: query.get('identity'), view:query.get('view')});
+        if (resumed.length > 1) { void socket.close({code:4004,reason:'stale'}); return; }
+        ticket = crypto.randomUUID();
+        socket.send(JSON.stringify({type:'restore', cols:96, rows:26, data:'resume-ok'}));
+        socket.send(JSON.stringify({type:'ready', target:'fixture', session:'A', identity:'77:$0', displayTicket:ticket}));
+      } else if (typeof frame !== 'string') {
+        input.push([query.get('session'), frame.toString()]);
+        socket.send(JSON.stringify({type:'inputAck',bytes:frame.length}));
+      } else signals.push(JSON.parse(frame));
+    });
   });
   await page.goto('http://127.0.0.1:' + server.address().port);
   await page.locator('#nav-sessions').click();
@@ -74,6 +101,33 @@ try {
     await page.getByRole('button', { name: '粘贴', exact: true }).click();
     await page.waitForFunction(() => !!window.clip);
   };
+  const visible = hidden => page.evaluate(hidden => {
+    Object.defineProperty(document,'hidden',{configurable:true,value:hidden});
+    document.dispatchEvent(new Event('visibilitychange'));
+    if(!hidden) window.dispatchEvent(new Event('focus'));
+  },hidden);
+  const expectSignal = async predicate => {
+    for(let i=0;i<80;i++){
+      if(signals.some(predicate)) return;
+      await page.waitForTimeout(25);
+    }
+    assert.fail('missing browser signal: '+JSON.stringify(signals));
+  };
+  const pauseAndReturn = async () => {
+    const n = opened.length, logins = connects;
+    signals.length = 0;
+    await visible(true);
+    await expectSignal(m=>m.type==='visibility' && m.hidden);
+    await visible(false);
+    await expectSignal(m=>m.type==='visibility' && !m.hidden);
+    currentSocket.send(JSON.stringify({type:'restore',cols:80,rows:25,data:'\x1bcresumed',acknowledge:true}));
+    await expectSignal(m=>m.type==='restored');
+    currentSocket.send(Buffer.alloc(65536,32));
+    await expectSignal(m=>m.type==='parsed' && m.bytes>=65536);
+    assert.equal(signals.filter(m=>m.type==='visibility').length,2);
+    assert.equal(opened.length,n);
+    assert.equal(connects,logins);
+  };
   const finish = async (value, denied = false) => page.evaluate(({ value, denied }) => {
     if (denied) window.clip.reject(new Error('denied'));
     else window.clip.resolve(value);
@@ -81,6 +135,7 @@ try {
   }, { value, denied });
 
   await select('A');
+  await pauseAndReturn();
   await paste();
   await select('B');
   await finish('stale-A');
@@ -103,6 +158,7 @@ try {
   assert.equal(connects, 0);
   await page.locator('.status-banner.error button').click();
   await page.locator('.agent-toolbar button:enabled').first().waitFor();
+  await pauseAndReturn();
   await select('B');
   await select('A');
   assert.equal(connects, 1);
@@ -110,8 +166,32 @@ try {
   assert(opened[0].view && opened[0].view === opened[2].view);
   assert.equal(opened[1].view, null);
   assert(switched.every(x => x.view === opened[0].view));
+  const backgroundClose = async () => {
+    signals.length = 0;
+    const count = resumed.length;
+    await visible(true);
+    await expectSignal(m => m.type==='visibility' && m.hidden);
+    await currentSocket.close({code:1000,reason:'fixture'});
+    await page.waitForTimeout(80);
+    assert.equal(resumed.length, count);
+    await visible(false);
+  };
+  await backgroundClose();
+  await expectSignal(m => m.type==='visibility' && !m.hidden);
+  await page.locator('.agent-toolbar button:enabled').first().waitFor();
+  await paste();
+  await finish('post-resume');
+  await page.waitForTimeout(100);
+  assert.deepEqual(input, [['A','current'], ['A','post-resume']]);
+  await backgroundClose();
+  await page.locator('.status-banner').filter({hasText:'原终端已失效'}).waitFor();
+  await visible(true); await visible(false);
+  await page.waitForTimeout(100);
+  assert.deepEqual(resumed, Array(2).fill({valid:true,session:'A',identity:'77:$0',view:opened[0].view}));
+  assert.equal(opened.length,3);
+  assert.equal(connects,1);
   assert.deepEqual(errors, []);
-  console.log('PASS: delayed paste, round trip, denied clipboard, special names, manual fallback and view reuse');
+  console.log('PASS: hidden/visible flow on shared and dedicated sockets, one-shot display recovery and refusal without logins, delayed paste, fallback and view reuse');
 } finally {
   await browser?.close();
   server.closeAllConnections();

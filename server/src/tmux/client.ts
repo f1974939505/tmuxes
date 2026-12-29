@@ -55,5 +55,5 @@ export async function controlClient(target: Target, token: string, name: string,
     throw new ClientSwitchError('dedicated', 'Cannot safely switch this client. Reopen manually in dedicated mode.');
   if (result.code !== 0 || !match)
     throw new ClientSwitchError('unavailable', 'Terminal control unavailable. Check the target connection.');
-  return { clientPid: Number(match[1]), serverPid: Number(match[2]) };
+  return { clientPid: Number(match[1]), serverPid: Number(match[2]), identity: match[2] + ':' + match[3] };
 }

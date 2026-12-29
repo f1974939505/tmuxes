@@ -1,6 +1,6 @@
 {
   "name": "tmuxes",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "description": "Run Codex, Claude Code, OpenCode and Hermes in tmux. Track projects, review results and open terminals across local, SSH and WSL sessions in one browser tab.",
   "keywords": [
     "tmux",

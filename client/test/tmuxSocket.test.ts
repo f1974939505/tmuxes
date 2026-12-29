@@ -1,6 +1,96 @@
 import { afterEach, expect, it, vi } from 'vitest';
 import { createTmuxSocket } from '../src/hooks/useTmuxSocket';
-afterEach(() => vi.unstubAllGlobals());
+afterEach(() => { vi.unstubAllGlobals(); vi.useRealTimers(); });
+
+function displayFixture() {
+  const sockets: Socket[] = [];
+  class Socket {
+    static OPEN = 1;
+    readyState = 0;
+    sent: (string | Uint8Array)[] = [];
+    constructor(readonly url: string) { sockets.push(this); }
+    onopen?: () => void;
+    onclose?: (event: {code: number}) => void;
+    onmessage?: (event: {data: string}) => void;
+    open() { this.readyState = 1; this.onopen?.(); }
+    send(frame: string | Uint8Array) { this.sent.push(frame); }
+    receive(message: object) { this.onmessage?.({data:JSON.stringify(message)}); }
+    close(code = 1001) { this.readyState = 3; this.onclose?.({code}); }
+  }
+  vi.stubGlobal('WebSocket',Socket);
+  const onClose = vi.fn(), onSuspended = vi.fn();
+  const socket = createTmuxSocket('ws://localhost/ws?target=test&view=one&session=A', {
+    onOpen() {}, onControl() {}, onOutput() {}, onClose, onSuspended,
+  });
+  const [first] = sockets;
+  first.open();
+  first.receive({type:'ready',session:'A',identity:'77:$1',displayTicket:'initial'});
+  return {socket, first, sockets, onSuspended, onClose};
+}
+
+it('resumes the latest confirmed display exactly once on foreground and discards unsent input', () => {
+  const {socket, first, sockets, onSuspended, onClose} = displayFixture();
+  socket.switchTo('B','77:$2');
+  first.receive({type:'ready',session:'B',seq:1,identity:'77:$2',displayTicket:'secret'});
+  socket.sendInput('x'.repeat(200000));
+  socket.visibility(true,false);
+  first.close();
+  expect(onSuspended).toHaveBeenCalledOnce();
+  socket.visibility(false,false);
+  expect(sockets).toHaveLength(1);
+  socket.visibility(false,true);
+  socket.visibility(false,true);
+  expect(sockets).toHaveLength(2);
+  const second = sockets[1];
+  const url = new URL(second.url);
+  expect(url.pathname).toBe('/ws/resume');
+  expect(Object.fromEntries(url.searchParams)).toEqual({target:'test',view:'one',session:'B',identity:'77:$2'});
+  second.open();
+  socket.sendInput('before-ready');
+  second.receive({type:'ready',session:'B',identity:'77:$2',displayTicket:'new'});
+  socket.sendInput('new input');
+  expect(second.sent).toEqual(['secret', new TextEncoder().encode('new input')]);
+  expect(onClose).not.toHaveBeenCalled();
+  socket.close();
+});
+
+it('handles a late close on foreground but never retries refusal or falls back to a new terminal', () => {
+  const {socket,first,sockets,onClose} = displayFixture();
+  socket.visibility(false,false);
+  socket.visibility(false,true);
+  first.close(1006);
+  sockets[1].open();
+  sockets[1].close(4004);
+  socket.visibility(true,false);
+  socket.visibility(false,true);
+  expect(sockets.map(s => new URL(s.url).pathname)).toEqual(['/ws','/ws/resume']);
+  expect(onClose).toHaveBeenCalledOnce();
+  expect(onClose).toHaveBeenCalledWith({code:4004});
+});
+
+it('abandons a hung display recovery after one timeout', () => {
+  vi.useFakeTimers();
+  const {socket,first,sockets,onClose} = displayFixture();
+  socket.visibility(true,false);
+  first.close(1000);
+  socket.visibility(false,true);
+  vi.advanceTimersByTime(20000);
+  socket.visibility(false,true);
+  expect(onClose).toHaveBeenCalledOnce();
+  expect(sockets).toHaveLength(2);
+  expect(sockets[1].readyState).toBe(3);
+});
+
+it.each(['switch','exit','foreground','dispose'])('does not restore on %s', reason => {
+  const {socket, first, sockets} = displayFixture();
+  if (reason !== 'foreground') socket.visibility(true,false);
+  if (reason === 'switch') socket.switchTo('B');
+  if (reason === 'exit') first.receive({type:'exit', code:255});
+  first.close();
+  if (reason === 'dispose') socket.close();
+  socket.visibility(false,true);
+  expect(sockets).toHaveLength(1);
+});
 it('retains the newest connecting geometry until the server is ready to accept controls', () => {
   const sent: string[] = [], controls: string[] = [];
   let instance: Socket;

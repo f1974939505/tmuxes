@@ -5,6 +5,7 @@ import { existsSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { dirname, join } from 'node:path';
 import { config } from './config.js';
+import { serveClient } from './clientFiles.js';
 import { log, logPath, flushLogs } from './logger.js';
 import { monitorEventLoopDelay } from 'node:perf_hooks';
 import { apiRouter } from './rest/router.js';
@@ -33,12 +34,7 @@ app.use('/api', apiRouter);
 const here = dirname(fileURLToPath(import.meta.url));
 const clientDist = [join(here, '..', '..', 'client', 'dist'), join(here, '..', 'public')].find(existsSync);
 if (clientDist) {
-  app.use(express.static(clientDist));
-  // SPA fallback for non-API GET routes (avoids path-to-regexp '*' quirks in Express 5).
-  app.use((req, res, next) => {
-    if (req.method !== 'GET' || req.path.startsWith('/api')) return next();
-    res.sendFile(join(clientDist, 'index.html'));
-  });
+  serveClient(app, clientDist);
   log.info(`serving client from ${clientDist}`);
 }
 

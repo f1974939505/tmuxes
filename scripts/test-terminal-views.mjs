@@ -53,12 +53,15 @@ try {
   const sessions = (await (await fetch(api + '/sessions')).json()).sessions;
   assert.equal(sessions.length, 20);
   assert(sessions.every(s => s.canSwitch && s.identity));
-  function view(name) {
-    const id = randomUUID();
-    const ws = new WebSocket('ws://' + addr + '/ws?target=env-fixture&view=' + id + '&session=' + encodeURIComponent(name) + '&cols=201&rows=47');
+  function view(name, dedicated = false, resume) {
+    const id = resume?.id ?? randomUUID();
+    const identity = sessions.find(s => s.name === name)?.identity;
+    const ws = new WebSocket('ws://' + addr + (resume ? '/ws/resume' : '/ws') + '?target=env-fixture' + (dedicated ? '' : '&view=' + id)
+      + (identity ? '&identity=' + encodeURIComponent(identity) : '') + '&session=' + encodeURIComponent(name) + '&cols=201&rows=47');
+    if (resume) ws.once('open', () => ws.send(resume.key));
     const screen = new headless.Terminal({ cols: 201, rows: 47, allowProposedApi: true });
     screen.loadAddon(new unicode.Unicode11Addon()); screen.unicode.activeVersion = '11';
-    const state = { ws, screen, ready: null, failed: null, id, text: () => screen.buffer.active.getLine(0)?.translateToString(true) };
+    const state = { ws, screen, ready: null, failed: null, id, restores:0, text: () => screen.buffer.active.getLine(0)?.translateToString(true) };
     sockets.push(state);
     ws.on('message', (data, binary) => {
       if (binary) {
@@ -69,7 +72,10 @@ try {
       const m = JSON.parse(String(data));
       if (m.type === 'restore' || m.type === 'geometry') {
         screen.write('', () => screen.resize(m.cols, m.rows));
-        if (m.data) screen.write(m.data);
+        if (m.data) screen.write(m.data, () => {
+          state.restores++;
+          if (m.acknowledge && ws.readyState === 1) ws.send(JSON.stringify({type:'restored'}));
+        });
       }
       if (m.type === 'ready') state.ready = m;
       if (m.type === 'switchFailed') { state.failed = m; console.log('switch refused', m.seq, m.message); }
@@ -194,7 +200,7 @@ try {
   other.ws.close();
   await closed;
   await delay(80);
-  const restored = view('12');
+  let restored = view('12');
   await until(() => restored.ready && restored.text()?.includes('SCREEN-12-'), 'parked PTY reuse');
   assert.equal(restored.ready.clientPid, other.ready.clientPid);
   assert.equal(launches().length, 3);
@@ -204,6 +210,93 @@ try {
   assert.equal(launches().length, 3);
   assert.equal(restored.ws.readyState, WebSocket.OPEN);
   console.log('multi-view, input isolation, protected session and stale identity passed');
+  const background = async (client, name) => {
+    await until(()=>client.restores > 0, 'first restore');
+    const count = client.restores;
+    const seen = () => Array.from({length:client.screen.rows}, (_,i)=>client.screen.buffer.active.getLine(i)?.translateToString(true)).join('\n');
+    client.ws.send(JSON.stringify({type:'visibility',hidden:true}));
+    const ack = once(client.ws,'message');
+    client.ws.send(JSON.stringify({type:'ping'}));
+    await ack;
+    const marker = 'hidden-' + name;
+    tmux('send-keys','-t','=' + name + ':',marker,'Enter');
+    await until(()=>tmux('capture-pane','-p','-t','=' + name + ':').includes(marker),'private tmux progress');
+    await delay(100);
+    assert(!seen().includes(marker));
+    client.ws.send(JSON.stringify({type:'visibility',hidden:false}));
+    await until(()=>client.restores===count+1 && seen().includes(marker), 'restore hidden work');
+    client.ws.send(Buffer.from('input-after-resume\r'));
+    await until(()=>tmux('capture-pane','-p','-t','=' + name + ':').includes('input-after-resume'),'input after foreground');
+  };
+  const recycle = async (client, name, dedicated = false) => {
+    const loginCount = launches().length;
+    const clientIds = () => tmux('list-clients', '-F', '#{client_pid}').split('\n').sort();
+    const before = clientIds();
+    const resume = { id: client.id, key: client.ready.displayTicket };
+    assert(resume.key);
+    const closed = once(client.ws, 'close');
+    client.ws.close(1001);
+    await closed;
+    await until(() => [...registry].some(t => t.idle && t.key === 'env-fixture/' + name), 'display parked');
+    const marker = 'detached-output-' + name;
+    tmux('send-keys', '-t', '=' + name + ':', marker, 'Enter');
+    await delay(80);
+    const next = view(name, dedicated, resume);
+    const seen = () => Array.from({length:next.screen.rows}, (_,i) =>
+      next.screen.buffer.active.getLine(i)?.translateToString(true)).join('\n');
+    await until(() => next.ready && next.restores && seen().includes(marker), 'display-only restore');
+    assert(next.ready.displayTicket && next.ready.displayTicket !== resume.key);
+    const replay = view(name, dedicated, resume);
+    assert.equal((await once(replay.ws, 'close'))[0], 4004);
+    next.ws.send(Buffer.from('after-display-recovery\r'));
+    await until(() => tmux('capture-pane','-p','-t','=' + name + ':').includes('after-display-recovery'), 'keyboard after recovery');
+    assert.deepEqual(clientIds(), before);
+    assert.equal(launches().length, loginCount);
+    return next;
+  };
+  await background(restored,'12');
+  restored = await recycle(restored, '12');
+  assert.equal(launches().length,3);
+  let single = view('14',true);
+  await until(()=>single.ready && single.text()?.includes('SCREEN-14-'),'dedicated ready');
+  await background(single,'14');
+  single = await recycle(single,'14',true);
+  const detach = once(single.ws,'close'); single.ws.close(); await detach;
+  await until(()=>[...registry].some(t=>!t.view && t.idle),'parked dedicated');
+  const reopen = view('14',true);
+  await until(()=>reopen.ready && reopen.text()?.includes('SCREEN-14-'),'dedicated reuse');
+  assert.equal(launches().length,4);
+  const closing = once(reopen.ws,'close'); reopen.ws.close(); await closing;
+  await until(()=>[...registry].some(t=>!t.view && t.idle),'reparked dedicated');
+  const realNow=Date.now;
+  const refresh = async () => {
+    invalidateSessionSnapshot('env-fixture');
+    const response=await fetch(api+'/sessions');assert.equal(response.status,200);
+    return (await response.json()).sessions;
+  };
+  assert.equal((await refresh()).find(s=>s.name==='14').canSwitch,false);
+  try {
+    Date.now=()=>realNow()+31*60000;
+    tmux('set-option','-t','14','destroy-unattached','on');
+    await refresh(); assert.equal(registry.size,2);
+    tmux('set-option','-t','14','destroy-unattached','off');
+    tmux('set-option','-s','exit-unattached','on');
+    await refresh(); assert.equal(registry.size,2);
+    tmux('set-option','-s','exit-unattached','off');
+    await refresh(); assert.equal(registry.size,1);
+    assert.equal(restored.ws.readyState, WebSocket.OPEN);
+    tmux('has-session','-t','=14');
+    assert.equal(launches().length,4);
+  } finally { Date.now=realNow; }
+  const offline = { id:restored.id, key:restored.ready.displayTicket };
+  const lastClose = once(restored.ws, 'close');
+  restored.ws.close(1001);
+  await lastClose;
+  disposeSshTargets();
+  const refused = view('12', false, offline);
+  assert.equal((await once(refused.ws, 'close'))[0], 4003);
+  assert.equal(launches().length, 4);
+  console.log('shared and dedicated resume, protected idle cleanup and zero automatic SSH launches passed');
 } finally {
   for (const { ws, screen } of sockets) { ws.terminate(); screen.dispose(); }
   disposeAll(); disposeSshTargets(); server.closeAllConnections(); server.close();

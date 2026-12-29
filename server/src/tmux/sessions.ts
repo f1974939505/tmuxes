@@ -18,7 +18,7 @@ import {
 import { isValidSessionName } from '../validate.js';
 import { applyNativeObservers, type NativeObserver } from '../nativeObservers.js';
 import { sshConnectionGeneration, sshTargetConnected, sshTargetStatus } from '../sshManagement.js';
-import { existingTerminal, registry } from '../ws/terminalSession.js';
+import { existingTerminal, registry, retirementCandidates } from '../ws/terminalSession.js';
 
 export type LaunchAgent = 'claude' | 'codex' | 'opencode' | 'hermes';
 
@@ -82,15 +82,20 @@ export async function listSessionSnapshot(target: Target): Promise<Snapshot> {
 }
 
 async function readSessionSnapshot(target: Target): Promise<Snapshot> {
+  const retire = retirementCandidates(target.id);
   const watchers = [...registry].filter(t => t.targetId === target.id).map(t => t.movementWatcher()).filter(Boolean);
-  const clients = watchers.length
-    ? "tmux list-clients -F 'TMUXES_CLIENT|#{client_pid}|#{pid}|#{session_id}|#{session_name}' 2>/dev/null || :; " : "";
+  const clients = (retire.length
+    ? "if [ \"$(tmux show-options -sv exit-unattached 2>/dev/null)\" = off ]; then printf 'TMUXES_RELEASE_OK\\n'; fi; " : "") +
+    (watchers.length
+      ? "tmux list-clients -F 'TMUXES_CLIENT|#{client_pid}|#{pid}|#{session_id}|#{session_name}' 2>/dev/null || :; " : "");
   const fallback = `tmux list-sessions -F ${sshQuote(SESSION_FORMAT)}`;
   const script = clients + `if [ -r /proc/self/environ ] && command -v grep >/dev/null; then printf 'TMUXES_VIEW_V1\\n'; fi; if [ -f "$HOME/.local/share/tmuxes/observer/native.py" ]; then python3 "$HOME/.local/share/tmuxes/observer/native.py" snapshot 2>/dev/null || { printf 'TMUXES_NATIVE_FAILED\\n'; ${fallback}; }; else ${fallback}; fi`;
   // One existing management request; observation happens locally on the target.
   const r = await runTargetCommand(target, (opts) => commandArgv(target, ['sh', '-c', script], opts),
     { timeoutMs: timeoutFor(target) });
   if (r.code === 0) {
+    const release = retire.length > 0 && r.stdout.startsWith('TMUXES_RELEASE_OK\n');
+    if (release) r.stdout = r.stdout.slice('TMUXES_RELEASE_OK\n'.length);
     if (watchers.length) {
       r.stdout = r.stdout.replace(/^TMUXES_CLIENT\|(\d+)\|(\d+)\|(\$\d+)\|([^\n]*)\n/gm,
         (_line, client, server, id, name) => {
@@ -100,7 +105,19 @@ async function readSessionSnapshot(target: Target): Promise<Snapshot> {
     }
     const canSwitch = r.stdout.startsWith('TMUXES_VIEW_V1\n') && process.env.TMUXES_TERMINAL_MODE !== 'session';
     r.stdout = r.stdout.replace(/^TMUXES_VIEW_V1\n/, '');
-    const parse = (raw: string) => parseSessions(raw).map(s => ({ ...s, canSwitch: canSwitch && !s.protectedSession }));
+    const parse = (raw: string) => {
+      const rows = parseSessions(raw);
+      // A parked client could have moved within tmux. Require a current,
+      // unambiguous server and safe detach policy for every session.
+      const server = rows[0]?.identity?.split(':')[0];
+      if (release && server && rows.every(s => s.identity?.split(':')[0] === server && s.protectedSession === false)) {
+        for (const close of retire) close(server);
+      }
+      const dedicated = new Set([...registry].filter(t => !t.view && t.currentGeneration && t.targetId === target.id)
+        .map(t => t.key + '\0' + (t.identity ?? '')));
+      return rows.map(s => ({ ...s, canSwitch: canSwitch && !s.protectedSession &&
+        !dedicated.has(target.id + '/' + s.name + '\0' + (s.identity ?? '')) }));
+    };
     if (r.stdout.startsWith('TMUXES_NATIVE_FAILED\n')) {
       return { sessions: applyNativeObservers(parse(r.stdout.slice('TMUXES_NATIVE_FAILED\n'.length)), []), observers: [] };
     }

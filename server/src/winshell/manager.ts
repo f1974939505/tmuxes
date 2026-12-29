@@ -6,6 +6,7 @@ import { isWindows } from '../platform.js';
 import { log } from '../logger.js';
 import { TerminalScreen } from '../terminalScreen.js';
 import type { ServerControl } from '../ws/protocol.js';
+import { DisplayTickets } from '../ws/viewer.js';
 import type { SessionInfo, WindowInfo } from '../tmux/formats.js';
 
 /** A definition of a launchable shell. */
@@ -34,6 +35,7 @@ function nowEpoch(): number {
  *  Survives client disconnects (the pty lives until killed or it exits), which
  *  is what gives "refresh / reconnect / multi-tab" persistence. */
 export class WinShellSession {
+  readonly displays = new DisplayTickets();
   readonly created = nowEpoch();
   private clients = new Set<ShellClient>();
   private pendingClients = new Set<ShellClient>();
@@ -80,6 +82,10 @@ export class WinShellSession {
     this.clients.clear();
     this.pendingClients.clear();
     this.onClosed(this.name);
+  }
+
+  snapshot(callback: Parameters<TerminalScreen['snapshot']>[0]) {
+    this.screen.snapshot(callback);
   }
 
   /** Restore terminal state before streaming live output and sending ready. */
@@ -184,6 +190,11 @@ export class WinShellManager {
     return this.sessions.has(name);
   }
 
+  resumeDisplay(name: string, ticket: string) {
+    const session = this.sessions.get(name);
+    return session?.displays.consume(ticket) ? session : undefined;
+  }
+
   private autoName(shell: ShellDef): string {
     for (let i = 1; i < 10000; i++) {
       const candidate = `${shell.id}-${i}`;
@@ -229,6 +240,7 @@ export class WinShellManager {
     if (!s) throw new ManagerError(404, `session "${oldName}" not found`);
     if (this.sessions.has(newName)) throw new ManagerError(409, `session "${newName}" already exists`);
     // Re-key the same live instance (its pty handlers read `this.name`).
+    s.displays.clear();
     this.sessions.delete(oldName);
     s.name = newName;
     this.sessions.set(newName, s);

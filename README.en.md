@@ -278,6 +278,12 @@ When you create a session, leave the name blank or use up to 64 ASCII letters, d
 
 Sessions that would be destroyed on detach and unsupported platforms use separate attachments. If the client cannot be verified, use **Reconnect** to open a dedicated terminal for the current session. The next eligible session resumes client reuse. To use dedicated attachments throughout, set `TMUXES_TERMINAL_MODE=session` before starting tmuxes. There is no automatic terminal login retry.
 
+**What happens when I return to a terminal?** While a tab is hidden, tmuxes keeps the screen current locally and shows the latest output when you return. A visible window continues to update even when it loses focus.
+
+If the browser loses its local display connection in the background, the original tab tries once to recover it when it regains focus. The single-use ticket stays in memory and expires within 30 minutes of disconnection. Recovery requires the same terminal, session and, for SSH, management connection. It never logs in to SSH, reattaches tmux or replays input. If recovery fails, click **Connect / Reconnect**.
+
+**Idle attachments.** During regular session refreshes, tmuxes can release tmux clients with no viewers for 30 minutes, or older clients idle for at least a minute when more than three are parked on one target. It can also release an unverified view replaced by a dedicated client. Cleanup requires a matching tmux server and safe detach settings. It never runs a separate SSH check or stops a Windows shell.
+
 ## 🌐 SSH connections
 
 tmuxes reads named `Host` entries from `~/.ssh/config` and skips wildcard patterns. Set up keys and host trust in your usual terminal. Expand the target and click **Connect / Reconnect**. You can also specify additional hosts at startup.
@@ -327,7 +333,7 @@ After verifying the display, set `LANG` in your login environment to that locale
 <details>
 <summary>Where are the logs for a frozen or disconnected terminal?</summary>
 
-Startup prints the PID and log path. Windows uses `%LOCALAPPDATA%\tmuxes\logs\server-<PID>.log`. Other systems use `~/.local/state/tmuxes/logs/server-<PID>.log`. Set `TMUXES_LOG_DIR` to override the directory. Logs record connections, timeouts and exits. Include the target type and time of the incident when reporting a problem.
+Startup prints the PID and log path. Windows uses `%LOCALAPPDATA%\tmuxes\logs\server-<PID>.log`. Other systems use `~/.local/state/tmuxes/logs/server-<PID>.log`. Set `TMUXES_LOG_DIR` to override the directory. Use timestamps and temporary IDs to trace tab visibility and freezing, display close codes and recovery, missed heartbeats, terminal exits and management recovery attempts. These entries exclude hostnames, commands, terminal text and recovery tickets. Include the target type and time of the incident when reporting a problem.
 
 If sending the initial command fails after session creation, the session stays available. Reopen it to check the shell.
 
@@ -361,17 +367,14 @@ If `node-gyp` picks up the wrong Python on Linux or WSL, use `PYTHON=/usr/bin/py
 
 ## 📋 Changelog
 
-### 1.0.0 (2026-12-26)
+### 1.0.1 (2026-12-30)
 
-- Added the Workbench, All projects and a terminal task bar. Switch between Tasks and Sessions in the sidebar. Detected agent work is grouped by sidebar folder or working directory.
-- Star up to three projects. Focus mode holds other completion alerts while decisions and errors still come through. Review finished turns, keep tasks open, set them aside or reopen them.
-- Automatic summaries run only when a turn finishes or moves into the background. Decisions and errors only raise alerts.
-- Added per-call costs, a running total, local billing reset and custom prices. Reasoning effort defaults to `medium`.
-- Configure provider presets, custom API URLs, a local proxy and keys, fetch models and test the connection in Briefing settings.
-- Recheck pane and agent ownership before and after reads to keep late answers from a previous process out of the current task.
-- Invalid SSH host entries and rejected WebSocket origins are omitted from diagnostic logs.
+- Fix a blank Workbench after upgrading on the same port when the browser kept an old copy of the start page.
+- Tolerate missed browser heartbeats. If the local display disconnects in the background, try once to restore the latest screen on return without replaying input.
+- Apply the same output limits to shared views, dedicated terminals and Windows native shells. Reuse matching attachments and retire idle tmux clients only when safe.
+- Log page freezes, display disconnects and recovery separately from interactive SSH exits and management failures. Replacing a management connection invalidates the old terminals for reuse. Returning to the page never starts an SSH login.
 
-[View 0.2.0 and earlier releases](https://github.com/f1974939505/tmuxes/blob/main/CHANGELOG.en.md)
+[View 1.0.0 and earlier releases](https://github.com/f1974939505/tmuxes/blob/main/CHANGELOG.en.md)
 
 <div align="center">
 <sub>Built with React, TypeScript, node-pty &amp; xterm.js — plus a lot of tmux. Happy babysitting. 🤖</sub>

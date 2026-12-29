@@ -5,6 +5,7 @@ import { config } from './config.js';
 import { sshDestination, type Target } from './targets.js';
 import { sshClientArgs } from './tmux/builder.js';
 import { classifySsh } from './ws/sshState.js';
+import { log } from './logger.js';
 
 interface RemoteCommand {
   command: string;
@@ -144,14 +145,18 @@ class SshManagementSession {
   ready = false;
   private pending?: PendingCommand;
 
+  private closedBy?: 'pipe' | 'timeout' | 'overflow' | 'process';
+
   constructor(target: Target, private readonly canRecover: boolean) {
+    log.info(`ssh management starting generation=${this.generation} trigger=${canRecover ? 'manual' : 'recovery'}`);
     this.child = spawn('ssh', connectArgsFor(target), { shell: false, windowsHide: true });
-    this.child.stdin.on('error', () => this.dispose(false));
+    this.child.stdin.on('error', () => { this.closedBy ??= 'pipe'; this.dispose(false); });
     this.child.stdout.on('data', (chunk: Buffer) => this.onStdout(chunk.toString('utf8')));
     this.child.stderr.on('data', (chunk: Buffer) => {
       this.sshStderr = (this.sshStderr + chunk.toString('utf8')).slice(-65536);
     });
     this.child.on('error', (err) => {
+      this.closedBy ??= 'process';
       this.finishPending(null, null, err.message);
       this.dispose();
     });
@@ -159,6 +164,8 @@ class SshManagementSession {
       const failure = classifySsh(this.sshStderr)?.state;
       const recover = !this.recoverySuppressed && this.ready && this.canRecover && code === 255
         && failure !== 'authfail' && failure !== 'hostkey';
+      const reason = this.closedBy ?? failure ?? (code === 255 ? 'ssh-error' : 'closed');
+      log.info(`ssh management exit generation=${this.generation} code=${code} reason=${reason} ready=${this.ready} recoveryEligible=${recover}`);
       this.closed = true;
       this.finishPending(code, signal, this.sshStderr || 'ssh connection closed');
       if (recover) scheduleRecovery(target, this);
@@ -220,13 +227,15 @@ class SshManagementSession {
       this.pending = pending;
       if (opts.timeoutMs) {
         pending.timer = setTimeout(() => {
+          this.closedBy = 'timeout';
+          log.warn(`ssh management timeout generation=${this.generation} priority=${opts.priority ?? 'normal'} ms=${opts.timeoutMs}`);
           this.resolvePending({ code: null, signal: 'SIGKILL', stdout: '', stderr: 'ssh command timed out' });
           this.dispose();
         }, opts.timeoutMs);
       }
 
       this.child.stdin.write(scriptFor(id, command, input, opts.memoryOnly, opts.encoded, opts.maxBytes), (err) => {
-        if (err) { this.finishPending(null, null, err.message); this.dispose(false); }
+        if (err) { this.closedBy ??= 'pipe'; this.finishPending(null, null, err.message); this.dispose(false); }
       });
     });
   }
@@ -236,6 +245,7 @@ class SshManagementSession {
     const pending = this.pending;
     if (!pending) { this.stdout = this.stdout.slice(-65536); return; }
     if (this.stdout.length > 16 * 1024 * 1024) {
+      this.closedBy = 'overflow';
       this.finishPending(255, null, 'ssh response exceeded size limit');
       this.dispose(); return;
     }
@@ -285,6 +295,7 @@ function cancelRecovery(key: string): void {
 function scheduleRecovery(target: Target, lost: SshManagementSession): void {
   const key = targetKey(target);
   if (stopping || sessions.get(key) !== lost || recoveryTimers.has(key)) return;
+  log.info(`ssh management recovery scheduled generation=${lost.generation} delayMs=${RECOVERY_DELAY_MS}`);
   const timer = setTimeout(() => {
     recoveryTimers.delete(key);
     if (!stopping && sessions.get(key) === lost) {
@@ -316,6 +327,7 @@ function startConnection(target: Target, canRecover: boolean): Promise<CommandRe
     sessions.set(key, session);
     const result = await session.run('true', undefined, { timeoutMs: 10_000 });
     session.ready = result.code === 0 && !session.closed;
+    log.info(`ssh management result generation=${session.generation} ready=${session.ready} trigger=${canRecover ? 'manual' : 'recovery'}`);
     if (!session.ready) session.dispose();
     return session.ready || result.code !== 0 ? result : offline();
   }).finally(() => { if (connecting.get(key) === attempt) connecting.delete(key); });

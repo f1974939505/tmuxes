@@ -91,37 +91,47 @@ export function TerminalPanel({ onMoved, canSwitch, openRequest, identity, targe
     let lastCols = initial.cols;
     let lastRows = initial.rows;
     let exited = false;
+    let displayEpoch = 0;
     let pendingOutput = 0;
 
     const socket = createTmuxSocket(
       terminalSocketUrl(targetId, session, initial.cols, initial.rows, reusable ? viewId : undefined, identity),
       {
-        onOpen: () => {
-          /* wait for bytes before declaring connected */
+        onOpen: () => socket.visibility(document.hidden, document.hasFocus()),
+        onSuspended: () => {
+          displayEpoch++;
+          pendingOutput = 0;
+          setStatus({ kind: 'connecting' });
         },
         onOutput: (bytes) => {
+          const epoch = displayEpoch;
           pendingOutput += bytes.byteLength;
           if (pendingOutput > 4 * 1024 * 1024) {
+            exited = true;
             socket.close();
             setStatus({ kind: 'error', message: tRef.current.terminalOutputOverflow });
             return;
           }
           handle.term.write(bytes, () => {
+            if (epoch !== displayEpoch) return;
             pendingOutput -= bytes.byteLength;
-            if (!disposed && reusable) socket.parsed(bytes.byteLength);
+            if (!disposed) socket.parsed(bytes.byteLength);
           });
         },
         onControl: (msg) => {
+          const epoch = displayEpoch;
           if (msg.type === 'restore') {
             // Geometry changes must stay ordered with xterm's asynchronous
             // parser; resizing before older bytes parse corrupts TUI layout.
             handle.term.write('', () => { if (!disposed) handle.term.resize(msg.cols, msg.rows); });
-            handle.term.write(msg.data);
+            handle.term.write(msg.data, () => {
+              if (!disposed && epoch === displayEpoch && msg.acknowledge) socket.restored();
+            });
           } else if (msg.type === 'geometry') {
             handle.term.write('', () => { if (!disposed) handle.term.resize(msg.cols, msg.rows); });
           } else if (msg.type === 'ready') {
             handle.term.write('', () => {
-              if (disposed || msg.session !== desired.current) return;
+              if (disposed || exited || epoch !== displayEpoch || msg.session !== desired.current) return;
               fallback.current = false;
               setStatus({ kind: 'connected' });
               if (document.hasFocus() && (document.activeElement === document.body ||
@@ -146,20 +156,21 @@ export function TerminalPanel({ onMoved, canSwitch, openRequest, identity, targe
             setStatus({
               kind: 'disconnected',
               message:
-                msg.code === 0 || msg.code === null
+                targetKind === 'ssh' && msg.code === 255 ? tRef.current.sshTerminalExited
+                : msg.code === 0 || msg.code === null
                   ? tRef.current.sessionEnded
                   : tRef.current.sessionEndedExit(msg.code),
             });
           }
         },
-        onClose: () => {
+        onClose: (event) => {
           if (!exited) {
+            exited = true;
             setStatus({
-              kind: targetKind === 'ssh' ? 'ssh' : 'disconnected',
-              message:
-                targetKind === 'ssh'
-                  ? tRef.current.sshInterrupted
-                  : tRef.current.disconnected,
+              kind: 'disconnected',
+              message: event.code === 1013 ? tRef.current.terminalBusy
+                : event.code === 4003 ? tRef.current.sshDisplayOffline
+                : event.code === 4004 ? tRef.current.displayExpired : tRef.current.viewerClosed,
             });
           }
         },
@@ -193,8 +204,24 @@ export function TerminalPanel({ onMoved, canSwitch, openRequest, identity, targe
       }, RESIZE_DEBOUNCE_MS);
     };
     const refit = () => scheduleFit();
-    const focusFit = () => scheduleFit(true);
-    const visibilityFit = () => { if (!document.hidden) scheduleFit(document.hasFocus()); };
+    const focusFit = () => {
+      socket.visibility(document.hidden, document.hasFocus());
+      scheduleFit(true);
+    };
+    const visibilityFit = () => {
+      socket.visibility(document.hidden, document.hasFocus());
+      if (!document.hidden) scheduleFit(document.hasFocus());
+    };
+    const pageHide = (ev: PageTransitionEvent) => {
+      socket.lifecycle('pagehide', ev.persisted);
+      socket.visibility(true, false);
+    };
+    const pageShow = (ev: PageTransitionEvent) => {
+      socket.lifecycle('pageshow', ev.persisted);
+      visibilityFit();
+    };
+    const freeze = () => { socket.lifecycle('freeze'); socket.visibility(true, false); };
+    const resume = () => { socket.lifecycle('resume'); visibilityFit(); };
     refitRef.current = refit;
     const observer = new ResizeObserver(refit);
     observer.observe(host);
@@ -202,8 +229,14 @@ export function TerminalPanel({ onMoved, canSwitch, openRequest, identity, targe
     // change character metrics without changing the host's CSS dimensions.
     window.addEventListener('resize', refit);
     window.addEventListener('focus', focusFit);
+    const blur = () => socket.visibility(document.hidden, false);
+    window.addEventListener('blur', blur);
     host.addEventListener('focusin', focusFit);
     document.addEventListener('visibilitychange', visibilityFit);
+    window.addEventListener('pageshow', pageShow);
+    window.addEventListener('pagehide', pageHide);
+    document.addEventListener('freeze', freeze);
+    document.addEventListener('resume', resume);
     document.fonts?.addEventListener('loadingdone', refit);
     void document.fonts?.ready.then(refit);
     if (document.hasFocus()) focusFit();
@@ -214,8 +247,13 @@ export function TerminalPanel({ onMoved, canSwitch, openRequest, identity, targe
       observer.disconnect();
       window.removeEventListener('resize', refit);
       window.removeEventListener('focus', focusFit);
+      window.removeEventListener('blur', blur);
       host.removeEventListener('focusin', focusFit);
       document.removeEventListener('visibilitychange', visibilityFit);
+      window.removeEventListener('pageshow', pageShow);
+      window.removeEventListener('pagehide', pageHide);
+      document.removeEventListener('freeze', freeze);
+      document.removeEventListener('resume', resume);
       document.fonts?.removeEventListener('loadingdone', refit);
       refitRef.current = () => {};
       dataSub.dispose();

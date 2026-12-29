@@ -15,7 +15,8 @@ const args = installed
   : ['server/bin/tmuxes.js', '--port', String(port), '--no-open'];
 const server = spawnPty(process.execPath, args, {
   cwd: installed ? resolve('.cache/terminal-local') : process.cwd(), cols: 100, rows: 30,
-  env: { ...process.env, TMUXES_OPEN: '', TMUXES_LOG_DIR: resolve('.cache/conpty-smoke-logs') },
+  env: { ...process.env, TMUXES_OPEN: '', TMUXES_HOSTS: '', TMUXES_LOG_DIR: resolve('.cache/conpty-smoke-logs'),
+    TMUXES_BRIEFING_DIR: resolve('.cache/conpty-smoke-logs', String(port)) },
 });
 let logs = '', code;
 server.onData(data => { logs += data; });
@@ -32,13 +33,34 @@ async function request(path, data) {
   if (!response.ok) throw new Error(`${response.status}: ${await response.text()}`);
   return response.json();
 }
-async function attach(name) {
-  let text = '', ready = false;
-  const ws = new WebSocket(`ws://127.0.0.1:${port}/ws?target=winlocal&session=${name}&cols=100&rows=30`);
+async function attach(name, previous) {
+  let ticket;
+  let text = '', ready = false, pong = false;
+  const ws = new WebSocket(`ws://127.0.0.1:${port}/ws${previous ? '/resume' : ''}?target=winlocal&session=${name}&cols=100&rows=30`);
   sockets.push(ws);
-  ws.on('message', (data, binary) => { if (binary) text += data.toString(); else if (JSON.parse(data.toString()).type === 'ready') ready = true; });
+  if (previous) ws.once('open', () => ws.send(previous));
+  ws.on('message', (data, binary) => {
+    if (binary) {
+      text += data.toString();
+      if(ws.readyState===1) ws.send(JSON.stringify({type:'parsed',bytes:data.length}));
+      return;
+    }
+    const msg=JSON.parse(data.toString());
+    if(msg.type==='ready') { ready=true; ticket=msg.displayTicket; }
+    if(msg.type==='pong') pong=true;
+    if(msg.type==='restore' && msg.acknowledge) {
+      text=msg.data;
+      ws.send(JSON.stringify({type:'restored'}));
+    }
+  });
   await until(() => ready, 'WS not ready');
-  return { ws, output: () => text };
+  if (!ticket || ticket === previous) throw new Error('Missing or reused display ticket');
+  return { ws, ticket, output: () => text, visibility: async hidden=>{
+    pong=false;
+    ws.send(JSON.stringify({type:'visibility',hidden}));
+    ws.send(JSON.stringify({type:'ping'}));
+    await until(()=>pong,'Visibility not acknowledged');
+  }};
 }
 try {
   await until(async () => { try { return (await fetch(base, { signal: AbortSignal.timeout(500) })).ok; } catch { return false; } }, 'HTTP not ready');
@@ -49,6 +71,12 @@ try {
   one.ws.send(Buffer.from("Write-Output ('MARK'+'ONE')\r"));
   two.ws.send(Buffer.from("Write-Output ('MARK'+'TWO')\r"));
   await until(() => one.output().includes('MARKONE') && two.output().includes('MARKTWO'), 'Input failed');
+  await one.visibility(true);
+  one.ws.send(Buffer.from("Write-Output ('HIDDEN'+'WIN')\r"));
+  await sleep(350);
+  if(one.output().includes('HIDDENWIN')) throw new Error('Hidden output was not suppressed');
+  await one.visibility(false);
+  await until(()=>one.output().includes('HIDDENWIN'),'Native foreground restore failed');
   one.ws.send(Buffer.from("1..1000 | ForEach-Object { 'output-line-' + $_ }\r"));
   for (let i = 0; i < 100; i++) {
     one.ws.send(JSON.stringify({ type: 'resize', cols: 80 + i % 40, rows: 24 + i % 10 }));
@@ -56,8 +84,8 @@ try {
   }
   two.ws.send(Buffer.from("Write-Output ('RESIZE'+'OK')\r"));
   await until(() => two.output().includes('RESIZEOK'), 'Resize blocked second terminal');
-  one.ws.close();
-  const reused = await attach('smoke_one');
+  await new Promise(resolve => { one.ws.once('close', resolve); one.ws.close(1001); });
+  const reused = await attach('smoke_one', one.ticket);
   reused.ws.send(Buffer.from("Write-Output ('REUSE'+'OK')\r"));
   await until(() => reused.output().includes('REUSEOK'), 'Reattach failed');
   await request('/api/targets');
@@ -66,7 +94,7 @@ try {
   await Promise.race([stopped, sleep(10000).then(() => { throw new Error('One Ctrl+C failed\n' + logs); })]);
   if (code !== 0) throw new Error('Shutdown exit ' + code + '\n' + logs);
   if (!logs.includes('shutdown complete')) throw new Error('Missing graceful shutdown log\n' + logs);
-  console.log(`PASS: ${installed ? "installed npm exec" : "local CLI"}, real ConPTY, two shells, output + 200 resizes, reattach, one Ctrl+C (${Date.now()-start}ms)`);
+  console.log(`PASS: ${installed ? "installed npm exec" : "local CLI"}, real ConPTY, two shells, output + 200 resizes, display-only resume, one Ctrl+C (${Date.now()-start}ms)`);
 } finally {
   for (const ws of sockets) ws.terminate();
   server.kill();
